@@ -746,6 +746,8 @@ class MachineLink:
             self.addInterfaceRates(data)
             self.state['stats'] = data
             self.orca.budget.onStats(self.machine.id, data)
+            for run in self.orca.runs.values():
+                run.onStats(self.machine.id, data)
             if not self.machine.is_local:
                 self.orca.finder.onStats(self.machine.id, data,
                                          self.active_route)

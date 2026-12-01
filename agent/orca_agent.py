@@ -98,6 +98,18 @@ DAEMON_START_TIMEOUT_S = 10.0
 DAEMON_LOCK_TIMEOUT_S = 5.0
 STATS_CACHE_S = 1.0
 WIFI_CACHE_S = 15.0
+# Power: powermetrics (macOS, root) or Intel RAPL (Linux, if readable).
+POWERMETRICS = '/usr/bin/powermetrics'
+POWER_INTERVAL_MS = 2000
+LOW_POWER_CACHE_S = 30.0
+RAPL_ENERGY = '/sys/class/powercap/intel-rapl:0/energy_uj'
+# Native macOS workspaces: ROS from a pixi environment at the workspace root,
+# set up from the manifest versioned in the workspace's repo.
+PIXI_MANIFEST_SOURCE = os.path.join('src', 'project', 'pixi', 'pixi.toml')
+SOCKETFILTERFW = '/usr/libexec/ApplicationFirewall/socketfilterfw'
+LIDAR_DRIVER_RELATIVE_PATH = os.path.join(
+    'install', 'multiscan_driver', 'lib', 'multiscan_driver',
+    'multiscan_driver')
 WIFI_COMMAND_TIMEOUT_S = 20.0
 COMMAND_TIMEOUT_S = 5.0
 
@@ -287,6 +299,87 @@ def temperatureCelsius():
         if text and text.strip().lstrip('-').isdigit():
             readings.append(int(text) / 1000.0)
     return max(readings) if readings else None
+
+
+def lowPowerMode():
+    '''macOS Low Power Mode on/off (pmset), None elsewhere.'''
+    if not IS_MACOS:
+        return None
+    match = re.search(r'^\s*lowpowermode\s+(\d)', runCommand(
+        ['pmset', '-g']) or '', re.M)
+    return match.group(1) == '1' if match else None
+
+
+class PowerSampler:
+    '''Package power in watts, sampled in the background.
+
+    macOS: a long-running `sudo -n powermetrics` (allowed by a sudoers rule
+    from the setup checklist; without it there is no reading). It reports
+    CPU + GPU + Neural Engine power of the whole chip, not per process, and
+    nothing for memory, storage or the power supply. Linux: the RAPL package
+    energy counter, if this user can read it (root-only on most kernels).'''
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.watts = None
+        self.source = None
+        self.low_power_mode = None
+        self.low_power_checked_s = 0.0
+        self.previous_energy = None  # (time_s, microjoules), RAPL
+        self.started = False
+
+    def start(self):
+        if self.started:
+            return
+        self.started = True
+        if IS_MACOS and os.path.exists(POWERMETRICS) \
+                and sudoAllows([POWERMETRICS]):
+            threading.Thread(target=self.readPowermetrics,
+                             daemon=True).start()
+
+    def readPowermetrics(self):
+        command = ['sudo', '-n', POWERMETRICS, '--samplers', 'cpu_power',
+                   '-i', str(POWER_INTERVAL_MS)]
+        try:
+            process = subprocess.Popen(command, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, text=True)
+        except OSError:
+            return
+        pattern = re.compile(r'^Combined Power.*:\s*([\d.]+)\s*mW')
+        for line in process.stdout:
+            match = pattern.match(line)
+            if match:
+                with self.lock:
+                    self.watts = float(match.group(1)) / 1000.0
+                    self.source = 'powermetrics'
+        with self.lock:
+            self.watts = None
+
+    def raplWatts(self):
+        text = readText(RAPL_ENERGY)
+        if not text or not text.strip().isdigit():
+            return None
+        now = (time.time(), int(text))
+        previous, self.previous_energy = self.previous_energy, now
+        if previous is None or now[1] < previous[1] or now[0] <= previous[0]:
+            return None
+        return (now[1] - previous[1]) / 1e6 / (now[0] - previous[0])
+
+    def sample(self):
+        self.start()
+        if time.time() - self.low_power_checked_s >= LOW_POWER_CACHE_S:
+            self.low_power_mode = lowPowerMode()
+            self.low_power_checked_s = time.time()
+        if not IS_MACOS:
+            watts = self.raplWatts()
+            if watts is not None:
+                with self.lock:
+                    self.watts, self.source = watts, 'rapl'
+        with self.lock:
+            if self.watts is None and self.low_power_mode is None:
+                return None
+            return {'watts': self.watts, 'source': self.source,
+                    'low_power_mode': self.low_power_mode}
 
 
 
@@ -530,6 +623,7 @@ class StatsSampler:
         self.wifi_lock = threading.Lock()
         self.wifi_cache = {}  # interface name -> (sampled_s, wifi info)
         self.wifi_refreshing = set()  # interface names; guarded by wifi_lock
+        self.power = PowerSampler()
 
     def cpuPercent(self):
         current = cpuTicks()
@@ -578,6 +672,7 @@ class StatsSampler:
             'memory_total_bytes': memoryTotalBytes(),
             'uptime_s': uptimeSeconds(),
             'temperature_c': temperatureCelsius(),
+            'power': self.power.sample(),
             'interfaces': self.interfaces(),
             'default_route': defaultRoute(),
         }
@@ -593,19 +688,63 @@ def git(repository, *args):
     return output.strip() if output is not None else None
 
 
+def pixiBinary():
+    found = shutil.which('pixi')
+    if found:
+        return found
+    default = os.path.expanduser('~/.pixi/bin/pixi')
+    return default if os.access(default, os.X_OK) else None
+
+
+def pixiStatus(root):
+    '''The workspace's pixi environment (native macOS ROS): whether pixi,
+    the manifest at the workspace root and its environment exist, and
+    whether the manifest matches the one versioned in src (None if src has
+    none).'''
+    manifest = os.path.join(root, 'pixi.toml')
+    source = os.path.join(root, PIXI_MANIFEST_SOURCE)
+    current = None
+    if os.path.isfile(manifest) and os.path.isfile(source):
+        current = fileHash(manifest) == fileHash(source)
+    return {
+        'binary': pixiBinary(),
+        'has_manifest': os.path.isfile(manifest),
+        'has_source_manifest': os.path.isfile(source),
+        'has_environment': os.path.isdir(
+            os.path.join(root, '.pixi', 'envs', 'default', 'conda-meta')),
+        'manifest_current': current,
+    }
+
+
 def workspaceStatus(path):
     '''Git and build state of a colcon workspace whose repo is <path>/src.'''
     root = os.path.expanduser(path)
     repository = os.path.join(root, 'src')
+    pixi = pixiStatus(root)
     status = {'path': path, 'exists': os.path.isdir(repository),
-              'ros_distros': installedRosDistros()}
+              'ros_distros': installedRosDistros(),
+              # "pixi": ROS comes from the workspace's pixi environment
+              # (run.sh and build.sh enter it); "system": /opt/ros
+              'ros_env': 'pixi' if pixi['has_manifest'] else 'system',
+              'pixi': pixi}
     if not status['exists']:
         return status  # a first deploy creates it
+
+    # Build state, also for a src that isn't a git checkout (copied some
+    # other way than Orca's push)
+    latest_build = os.path.join(root, 'log', 'latest_build')
+    status['has_install'] = os.path.isdir(os.path.join(root, 'install'))
+    status['last_build_s'] = (os.stat(latest_build).st_mtime
+                              if os.path.exists(latest_build) else None)
+    status['ros_distro'] = builtRosDistro(root)
+    usage = shutil.disk_usage(root)
+    status['disk'] = {'free_bytes': usage.free, 'total_bytes': usage.total}
 
     head = git(repository, 'rev-parse', 'HEAD')
     status['is_git'] = head is not None
     if head is None:
         return status
+    status['fingerprint'] = codeFingerprint(repository)
     porcelain = git(repository, 'status', '--porcelain') or ''
     last_commit = (git(repository, 'log', '-1', '--format=%s%x1f%ct')
                    or '\x1f0').split('\x1f')
@@ -623,14 +762,6 @@ def workspaceStatus(path):
             if line[:1] in ('+', '-', 'U')]),
     })
 
-    latest_build = os.path.join(root, 'log', 'latest_build')
-    status['has_install'] = os.path.isdir(os.path.join(root, 'install'))
-    status['last_build_s'] = (os.stat(latest_build).st_mtime
-                              if os.path.exists(latest_build) else None)
-    status['fingerprint'] = codeFingerprint(repository)
-    status['ros_distro'] = builtRosDistro(root)
-    usage = shutil.disk_usage(root)
-    status['disk'] = {'free_bytes': usage.free, 'total_bytes': usage.total}
     return status
 
 
@@ -940,11 +1071,20 @@ def setupChecks(options):
                   'socat, kill or qemu-img, so starting, stopping or '
                   'force-stopping the VM from Orca fails.')
     if options.get('workspace'):
-        distros = installedRosDistros()
-        check('ros', 'ROS 2', 'ok' if distros else 'todo',
-              'Installed: %s.' % ', '.join(distros) if distros else
-              'No ROS under /opt/ros: install it to build the workspace.')
         root = os.path.expanduser(options['workspace'])
+        pixi = pixiStatus(root)
+        if IS_MACOS or pixi['has_manifest']:
+            check(*pixiCheck(options['workspace'], pixi))
+        else:
+            distros = installedRosDistros()
+            check('ros', 'ROS 2', 'ok' if distros else 'todo',
+                  'Installed: %s.' % ', '.join(distros) if distros else
+                  'No ROS under /opt/ros: install it to build the '
+                  'workspace.')
+        if IS_MACOS:
+            firewall = driverFirewallCheck(root)
+            if firewall:
+                check(*firewall)
         built = os.path.exists(os.path.join(root, 'install', 'setup.sh'))
         exists = os.path.isdir(os.path.join(root, 'src'))
         check('workspace', 'Workspace', 'ok' if built else 'todo',
@@ -952,7 +1092,62 @@ def setupChecks(options):
               '%s %s: deploy and build it from the Deploy page.' % (
                   options['workspace'],
                   'is not built' if exists else 'does not exist'))
+    if IS_MACOS and os.path.exists(POWERMETRICS):
+        allowed = sudoAllows([POWERMETRICS])
+        check('power-sudo', 'Power readings', 'ok' if allowed else 'optional',
+              'The card shows the chip\'s power draw (powermetrics).'
+              if allowed else 'powermetrics needs sudo: allow it without a '
+              'password to see the power draw on the card and in runs.')
     return checks
+
+
+def pixiCheck(workspace, pixi):
+    '''(id, title, state, detail) for a native macOS workspace's ROS.'''
+    if not pixi['binary']:
+        return ('pixi', 'ROS 2 (pixi)', 'todo',
+                'pixi isn\'t installed: it provides ROS on macOS.')
+    if not pixi['has_manifest']:
+        return ('pixi', 'ROS 2 (pixi)', 'todo',
+                'No pixi.toml in %s yet: set up its ROS environment%s.' % (
+                    workspace, '' if pixi['has_source_manifest'] else
+                    ' after deploying the workspace (the manifest comes '
+                    'from src/project/pixi)'))
+    if not pixi['has_environment']:
+        return ('pixi', 'ROS 2 (pixi)', 'todo',
+                'pixi.toml is there but its environment isn\'t installed.')
+    if pixi['manifest_current'] is False:
+        return ('pixi', 'ROS 2 (pixi)', 'todo',
+                'pixi.toml differs from src/project/pixi/pixi.toml: update '
+                'the environment.')
+    return ('pixi', 'ROS 2 (pixi)', 'ok',
+            'ROS from the workspace\'s pixi environment.')
+
+
+def driverFirewallCheck(root):
+    '''The LiDAR driver needs an application firewall exception on macOS:
+    otherwise the sensor's UDP stream is dropped at the socket (no prompt
+    appears for a command-line binary). None if there's no driver build or
+    the firewall is off.'''
+    # The firewall goes by the executable's real path, and ignores
+    # symlinks (colcon --symlink-install links it into build/).
+    driver = os.path.realpath(os.path.join(root, LIDAR_DRIVER_RELATIVE_PATH))
+    if not os.path.exists(driver) or not os.path.exists(SOCKETFILTERFW):
+        return None
+    state = runCommand([SOCKETFILTERFW, '--getglobalstate']) or ''
+    if 'enabled' not in state:
+        return None
+    allowed = False
+    listing = (runCommand([SOCKETFILTERFW, '--listapps']) or '').splitlines()
+    for index, line in enumerate(listing):
+        path = line.split(':', 1)[-1].strip()
+        if path == driver:
+            following = listing[index + 1] if index + 1 < len(listing) else ''
+            allowed = 'Allow incoming' in following
+    return ('driver-firewall', 'LiDAR driver firewall exception',
+            'ok' if allowed else 'todo',
+            'The firewall lets the multiScan driver receive scans.' if allowed
+            else 'The firewall is on and doesn\'t allow the multiScan '
+            'driver: its scans are dropped.')
 
 
 

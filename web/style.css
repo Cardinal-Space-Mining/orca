@@ -869,6 +869,7 @@ pre.code {
     margin-bottom: 12px;
 }
 .run-head h2 { display: inline; margin-right: 10px; }
+.run-usage { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: -4px 0 10px; font-size: 13px; }
 /* A narrow panel puts the head's controls under its text. */
 .run-head { flex-wrap: wrap; }
 .run-head > div:first-child { flex: 1 1 320px; min-width: 0; }

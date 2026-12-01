@@ -96,6 +96,27 @@ lance ALL=(root) NOPASSWD: /usr/bin/systemctl reboot
 lance ALL=(root) NOPASSWD: /sbin/shutdown -r now
 ```
 
+## Native macOS workspaces
+
+A mac can run lance-ws itself (perception, the LiDAR driver, lance; not the
+Phoenix motor drivers, which stay on Linux or the VM), with ROS from a pixi
+environment at the workspace root. Give the mac a `workspace` in
+`machines.json`, deploy to it, then work through its checklist:
+
+- **ROS 2 (pixi):** installs pixi if needed, copies
+  `src/project/pixi/pixi.toml` and `pixi.lock` to the workspace root and
+  installs the environment. `run.sh` and `build.sh` enter it by themselves,
+  so launches and builds work as on Linux. The item turns to *todo* when the
+  manifest in `src` changes.
+- **LiDAR driver firewall exception:** with the application firewall on, the
+  multiScan driver's UDP stream is dropped unless the driver is allowed. The
+  fix adds the built binary's real path (the firewall ignores symlinks);
+  rebuilding at the same path keeps the exception.
+- **Power readings** (optional): a sudoers rule for `/usr/bin/powermetrics`
+  only. The card then shows the chip's power draw (CPU + GPU + Neural
+  Engine; not memory, storage or the power supply), and launches record the
+  mean per machine. Low power mode is shown with or without it.
+
 ## macOS VM hosts (robot mac)
 
 - csm-vm at the path in `machines.json` (`vm.csm_vm_path`, normally

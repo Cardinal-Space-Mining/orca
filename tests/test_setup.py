@@ -11,7 +11,7 @@ from unittest import mock
 from backend import setup
 from backend.inventory import SETUP_TAGS, InventoryError, parseMachine
 from backend.runs import PlanError
-from backend.setup import FIXES, Setup, scriptFor
+from backend.setup import FIXES, WORKSPACE_FIXES, Setup, scriptFor
 
 
 class SetupTest(unittest.TestCase):
@@ -34,6 +34,39 @@ class SetupTest(unittest.TestCase):
                 self.assertIn('NOPASSWD:', body)
                 self.assertNotIn('NOPASSWD: ALL', body)
                 self.assertIn('-m 0440', body)
+
+    def test_workspace_fix_scripts_are_valid_bash(self):
+        for check_id, (title, body) in WORKSPACE_FIXES.items():
+            with self.subTest(check_id):
+                script = scriptFor(check_id, title,
+                                   'WORKSPACE="$HOME"/lance-ws\n' + body)
+                result = subprocess.run(['bash', '-n'], input=script,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_power_rule_is_narrow(self):
+        body = FIXES['power-sudo'][1]
+        self.assertIn('visudo -cf', body)
+        self.assertIn('NOPASSWD: /usr/bin/powermetrics', body)
+        self.assertIn('-m 0440', body)
+
+    def test_workspace_fix_gets_the_machine_workspace(self):
+        link = types.SimpleNamespace(machine=types.SimpleNamespace(
+            workspace='~/lance-ws', label='mac'))
+        written = {}
+
+        async def call(method, params):
+            written.update(params)
+            return {'path': params['path']}
+        link.call = call
+        orca = types.SimpleNamespace()
+        command = asyncio.run(Setup(orca).fixCommand(link, 'pixi'))
+        self.assertEqual(command[0], '/bin/bash')
+        self.assertIn('WORKSPACE="$HOME"/lance-ws\n', written['content'])
+        self.assertIn('src/project/pixi/pixi.toml', written['content'])
+        link.machine.workspace = '~/lance ws; rm -rf /'
+        with self.assertRaises(PlanError):
+            asyncio.run(Setup(orca).fixCommand(link, 'driver-firewall'))
 
     def test_inventory_roles(self):
         machine = parseMachine({'id': 'robot', 'setup': ['can']}, 'test')

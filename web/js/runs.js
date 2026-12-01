@@ -122,7 +122,7 @@ function PausedNotice({ entry }) {
                 : 'Fetch output now'}</button></div>`;
 }
 
-function RunDetail({ run, now, isCompetition }) {
+function RunDetail({ run, machines, now, isCompetition }) {
     const [selectedKey, setSelectedKey] = useState(null);
     const [sideBySide, setSideBySide] = useState(run.processes.length > 1);
     const processes = run.processes;
@@ -182,6 +182,7 @@ function RunDetail({ run, now, isCompetition }) {
                 </div>
             </div>
             ${run.error && html`<div class="error-banner">${run.error}</div>`}
+            <${RunUsage} usage=${run.usage} machines=${machines} />
             ${!sideBySide && html`<div class="process-tabs">
                 ${processes.map((entry) => html`<${ProcessTab}
                     key=${entry.key} entry=${entry} now=${now}
@@ -192,6 +193,32 @@ function RunDetail({ run, now, isCompetition }) {
                     : selected && consoleFor(selected)}
             </div>
         </section>`;
+}
+
+
+/* Mean CPU and power of each machine while the launch ran. Power is the
+ * whole chip on a mac, the CPU package on Linux; low power mode trades
+ * ~1.7x slower processing for ~half the power. */
+function RunUsage({ usage, machines }) {
+    const entries = Object.entries(usage || {})
+        .filter(([, summary]) => summary.num_samples > 0);
+    if (entries.length === 0) return null;
+    const label = (machineId) => {
+        const link = (machines || []).find(
+            (entry) => entry.machine.id === machineId);
+        return link ? link.machine.label : machineId;
+    };
+    return html`
+        <div class="run-usage muted">
+            ${entries.map(([machineId, summary]) => html`
+                <span class="item" key=${machineId}>${label(machineId)}:
+                    ${summary.cpu_percent_mean != null && html` CPU <b>${
+                        summary.cpu_percent_mean.toFixed(0)}%</b>`}
+                    ${summary.power_w_mean != null && html` · power <b>${
+                        summary.power_w_mean.toFixed(1)} W</b>`}
+                    ${summary.low_power_mode === true
+                        && html` · low power mode`}</span>`)}
+        </div>`;
 }
 
 
@@ -212,6 +239,7 @@ export function RunsView({ state, selectedId, onSelect, now }) {
                 <${RunList} runs=${runs} selectedId=${run && run.run_id}
                     onSelect=${onSelect} now=${now} />
                 ${run && html`<${RunDetail} key=${run.run_id} run=${run}
+                    machines=${state.machines}
                     now=${now} isCompetition=${state.settings
                         .competition_mode} />`}
             </div>`}`;

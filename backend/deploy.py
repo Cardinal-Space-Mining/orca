@@ -160,8 +160,13 @@ class Deployer:
             flags.append('--no-sim')
         if options.get('native_arch'):
             flags.append('--native-arch')
-        command = 'source /opt/ros/%s/setup.bash && exec ./src/build.sh %s' % (
-            shlex.quote(self.rosDistro(link)), ' '.join(flags))
+        workspace = link.state['workspace'] or {}
+        if workspace.get('ros_env') == 'pixi':
+            # build.sh enters the workspace's pixi environment itself
+            command = 'exec ./src/build.sh %s' % ' '.join(flags)
+        else:
+            command = 'source /opt/ros/%s/setup.bash && exec ./src/build.sh ' \
+                '%s' % (shlex.quote(self.rosDistro(link)), ' '.join(flags))
         return ['bash', '-c', command]
 
     # --- Deploy runs ---

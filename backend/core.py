@@ -312,17 +312,28 @@ class Orca:
         await self.stopMonitor()
         info = link.state['info'] or {}
         root = expandHome(link.machine.workspace, info)
-        distro = workspace.get('ros_distro') or (
-            workspace.get('ros_distros') or [None])[-1]
-        if not distro:
-            raise PlanError('no ROS found on %s' % link.machine.label)
+        if workspace.get('ros_env') == 'pixi':
+            # the same environment run.sh enters (src/project/pixi)
+            pixi = (workspace.get('pixi') or {}).get('binary')
+            if not pixi:
+                raise PlanError('pixi is not installed on %s'
+                                % link.machine.label)
+            ros_setup = 'eval "$(%s shell-hook --manifest-path %s ' \
+                '--shell bash)"' % (shlex.quote(pixi),
+                                    shlex.quote(root + '/pixi.toml'))
+        else:
+            distro = workspace.get('ros_distro') or (
+                workspace.get('ros_distros') or [None])[-1]
+            if not distro:
+                raise PlanError('no ROS found on %s' % link.machine.label)
+            ros_setup = 'source ' + shlex.quote(
+                '/opt/ros/%s/setup.bash' % distro)
         with open(MONITOR_SOURCE_PATH) as file:
             source = file.read()
         script = await link.call('file.write', {
             'path': '~/.orca/ros_monitor.py', 'content': source})
-        command = 'source %s && source %s && ' % (
-            shlex.quote('/opt/ros/%s/setup.bash' % distro),
-            shlex.quote(root + '/install/setup.bash'))
+        command = '%s && source %s && ' % (
+            ros_setup, shlex.quote(root + '/install/setup.bash'))
         if self.settings['budget']['monitor_local_dds']:
             command += ('export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp '
                         'CYCLONEDDS_URI=%s && ' % shlex.quote(

@@ -101,6 +101,39 @@ FIXES = {
     'vm-tools': (
         'Install QEMU and socat with Homebrew',
         '/opt/homebrew/bin/brew install qemu socat\n'),
+    'power-sudo': (
+        'Let Orca read the power draw (powermetrics) without a password',
+        'RULE="$(mktemp)"\n'
+        'echo "$(id -un) ALL=(root) NOPASSWD: /usr/bin/powermetrics" '
+        '> "$RULE"\n'
+        'sudo visudo -cf "$RULE"\n'
+        'sudo install -o root -g wheel -m 0440 "$RULE" '
+        '/etc/sudoers.d/orca-power\n'
+        'rm -f "$RULE"\n'),
+}
+# Fixes that need the machine's workspace path ($WORKSPACE in the script).
+WORKSPACE_FIXES = {
+    'pixi': (
+        'Set up ROS (pixi environment) for the native workspace',
+        'cd "$WORKSPACE"\n'
+        'PIXI="$(command -v pixi || echo "$HOME/.pixi/bin/pixi")"\n'
+        'if [ ! -x "$PIXI" ]; then\n'
+        '  curl -fsSL https://pixi.sh/install.sh | bash\n'
+        '  PIXI="$HOME/.pixi/bin/pixi"\n'
+        'fi\n'
+        'cp src/project/pixi/pixi.toml pixi.toml\n'
+        '[ -f src/project/pixi/pixi.lock ] && cp src/project/pixi/pixi.lock '
+        'pixi.lock\n'
+        '"$PIXI" install\n'),
+    'driver-firewall': (
+        'Allow the multiScan driver through the macOS firewall',
+        '# the real file: the firewall ignores symlinks (--symlink-install)\n'
+        'DRIVER="$(readlink -f "$WORKSPACE/install/multiscan_driver/lib/'
+        'multiscan_driver/multiscan_driver")"\n'
+        'sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add '
+        '"$DRIVER"\n'
+        'sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp '
+        '"$DRIVER"\n'),
 }
 # Fixed elsewhere in the app.
 LINK_FIXES = {'workspace': ('Deploy', '#/deploy')}
@@ -145,7 +178,8 @@ class Setup:
         link.publish()
 
     def fixFor(self, check_id: str):
-        if check_id in FIXES or check_id == 'sharing':
+        if check_id in FIXES or check_id in WORKSPACE_FIXES \
+                or check_id == 'sharing':
             return {'kind': 'terminal'}
         if check_id == 'csm-vm':
             return {'kind': 'terminal'} if localRunVm() else None
@@ -164,6 +198,15 @@ class Setup:
             title, body = await self.pushRunVm(link)
         elif check_id in FIXES:
             title, body = FIXES[check_id]
+        elif check_id in WORKSPACE_FIXES:
+            workspace = link.machine.workspace
+            if not workspace or not SAFE_PATH.match(workspace):
+                raise PlanError('%s has no usable workspace path'
+                                % link.machine.label)
+            title, body = WORKSPACE_FIXES[check_id]
+            shell_path = ('"$HOME"/' + workspace[2:]
+                          if workspace.startswith('~/') else '"%s"' % workspace)
+            body = 'WORKSPACE=%s\n' % shell_path + body
         else:
             raise PlanError('nothing to run for "%s"' % check_id)
         written = await link.call('file.write', {

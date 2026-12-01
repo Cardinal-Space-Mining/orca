@@ -138,7 +138,24 @@ function Meters({ stats, info }) {
                     ? `${stats.temperature_c.toFixed(0)}°C` : '1 min avg'} />
             <${Meter} label="Uptime" value=${formatDuration(stats.uptime_s)}
                 detail="since boot" />
+            ${stats.power && html`<${Meter} label="Power"
+                value=${stats.power.watts == null ? '–'
+                    : `${stats.power.watts.toFixed(1)} W`}
+                detail=${powerDetail(stats.power)} />`}
         </div>`;
+}
+
+/* The power reading is the whole chip (CPU + GPU + Neural Engine) on a mac,
+ * the CPU package on Linux; low power mode slows everything ~1.7x. */
+function powerDetail(power) {
+    const parts = [];
+    if (power.low_power_mode === true) parts.push('low power mode');
+    else if (power.low_power_mode === false) parts.push('normal power');
+    if (power.watts == null && power.low_power_mode != null)
+        parts.push('no reading');
+    else if (power.source === 'rapl') parts.push('CPU package');
+    else if (power.source === 'powermetrics') parts.push('chip');
+    return parts.join(' · ');
 }
 
 function wifiSummary(wifi) {

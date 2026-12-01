@@ -184,12 +184,12 @@ function LowPowerToggle({ machineId, isOn }) {
         setIsBusy(false);
     }
     return html`
-        <button class="caption caption-toggle ${isOn ? 'on' : ''} ${
-            error ? 'failed' : ''}" onClick=${toggle} disabled=${isBusy}
+        <button class="pill pill-toggle ${error ? 'bad' : isOn ? 'warn' : ''}"
+            onClick=${toggle} disabled=${isBusy}
             title=${error || `macOS low power mode is ${isOn ? 'on' : 'off'}:
                 about half the power, every stage about 1.7x slower. Click to
                 turn it ${isOn ? 'off' : 'on'}.`}>
-            ${isBusy ? 'switching…' : `low power: ${isOn ? 'on' : 'off'}`}
+            ${isBusy ? 'switching…' : `low power ${isOn ? 'on' : 'off'}`}
         </button>`;
 }
 

@@ -75,6 +75,19 @@ class Deployer:
     def remotePath(self, link, path: str) -> str:
         return '%s:%s' % (link.active_route.target(), path)
 
+    def remoteRsyncOptions(self, link) -> list:
+        '''Which rsync to run on the target, and its progress options. A
+        mac's own rsync is openrsync, which refuses GNU rsync's --info; use
+        Homebrew's GNU rsync there when it's installed (brew install
+        rsync, a setup checklist item).'''
+        info = link.state['info'] or {}
+        if info.get('platform') != 'macos':
+            return ['--info=stats1,progress2']
+        if info.get('gnu_rsync'):
+            return ['--rsync-path=' + info['gnu_rsync'],
+                    '--info=stats1,progress2']
+        return ['--stats']
+
     # --- Pushing code ---
 
     def pushArgv(self, link, delete: bool, dry_run: bool = False) -> list:
@@ -82,9 +95,11 @@ class Deployer:
         if delete:
             argv.append('--delete')
         if dry_run:
-            argv += ['--dry-run', '--itemize-changes']
+            argv += ['--dry-run', '--itemize-changes'] + [
+                option for option in self.remoteRsyncOptions(link)
+                if option.startswith('--rsync-path')]
         else:
-            argv += ['--info=stats1,progress2']
+            argv += self.remoteRsyncOptions(link)
         argv += WORKSPACE_FILTERS
         argv += [self.localWorkspace().rstrip('/') + '/',
                  self.remotePath(link, self.remoteWorkspace(link) + '/')]
@@ -262,8 +277,8 @@ class Deployer:
         remote_directory = self.remoteWorkspace(link) + '/' + BAG_DIRECTORY
         sources = [self.remotePath(link, remote_directory + '/' + name)
                    for name in names]
-        argv = (['rsync', '-a', '--partial', '--info=stats1,progress2', '-e',
-                 self.rsyncShell(link)] + sources + [destination + '/'])
+        argv = (['rsync', '-a', '--partial'] + self.remoteRsyncOptions(link)
+                + ['-e', self.rsyncShell(link)] + sources + [destination + '/'])
         label = 'Pull %d bag%s from %s' % (len(names),
                                            '' if len(names) == 1 else 's',
                                            link.machine.label)

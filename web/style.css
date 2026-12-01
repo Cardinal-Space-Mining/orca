@@ -654,6 +654,23 @@ footer {
     overflow: hidden;
     text-overflow: ellipsis;
 }
+/* Low power mode switch in the power meter's caption line */
+.meter .caption-toggle {
+    display: block;
+    max-width: 100%;
+    padding: 0;
+    border: 0;
+    background: none;
+    font: inherit;
+    font-size: 11.5px;
+    text-align: left;
+    cursor: pointer;
+    text-decoration: underline dotted;
+    text-underline-offset: 2px;
+}
+.meter .caption-toggle.on { color: var(--warn); }
+.meter .caption-toggle.failed { color: var(--bad); }
+.meter .caption-toggle:disabled { cursor: progress; }
 
 
 /* --- Controls -------------------------------------------------------------- */

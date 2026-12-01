@@ -42,6 +42,7 @@ Small HTTP server for Orca's web interface (standard library only).
     POST /api/machines/<id>/sharing/down    {"name"}
     POST /api/machines/<id>/sharing/refresh
     POST /api/machines/<id>/setup/refresh   re-run its setup checklist
+    POST /api/machines/<id>/power/low-power {"enabled"}: macOS low power mode
     GET  /api/discovery/networks?machine_id= networks worth scanning from it
     POST /api/discovery/scan                {"machine_id", "cidr"}: hosts,
                                             with known machines marked
@@ -382,6 +383,10 @@ class HttpServer:
                 link = orca.link(machine_id)
                 await orca.sharing.refresh(link)
                 return link.state['sharing'] or {}
+        if method == 'POST' and parts == ['power', 'low-power']:
+            link = orca.link(machine_id)
+            return await link.call('power.set_low_power_mode', {
+                'enabled': bool(request.json().get('enabled'))})
         if method == 'POST' and parts == ['setup', 'refresh']:
             link = orca.link(machine_id)
             await orca.setup.refresh(link)

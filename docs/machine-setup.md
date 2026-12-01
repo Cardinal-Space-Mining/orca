@@ -108,14 +108,22 @@ environment at the workspace root. Give the mac a `workspace` in
   installs the environment. `run.sh` and `build.sh` enter it by themselves,
   so launches and builds work as on Linux. The item turns to *todo* when the
   manifest in `src` changes.
-- **LiDAR driver firewall exception:** with the application firewall on, the
-  multiScan driver's UDP stream is dropped unless the driver is allowed. The
-  fix adds the built binary's real path (the firewall ignores symlinks);
-  rebuilding at the same path keeps the exception.
-- **Power readings** (optional): a sudoers rule for `/usr/bin/powermetrics`
-  only. The card then shows the chip's power draw (CPU + GPU + Neural
-  Engine; not memory, storage or the power supply), and launches record the
-  mean per machine. Low power mode is shown with or without it.
+- **Firewall exceptions for ROS programs:** with the application firewall
+  on, incoming UDP to a program it doesn't allow is dropped at the socket
+  (no prompt appears for a command-line program): the multiScan driver gets
+  no scans, and DDS from the mac's VM (`run.sh --vm-link`, the split robot)
+  never reaches the mac's nodes. The fix allows the workspace's executables
+  and the environment's Python, Foxglove bridge, robot_state_publisher and
+  joy, by real path (the firewall ignores symlinks). Rebuilding keeps the
+  paths, but new executables need the fix again.
+- **rsync (Homebrew):** `brew install rsync`. macOS's own rsync is openrsync,
+  which can't show a push's progress; Orca uses Homebrew's GNU rsync on a
+  mac when it's installed.
+- **Power readings and low power mode** (optional): a sudoers rule for
+  `/usr/bin/powermetrics` and `pmset -a lowpowermode 0|1` only. The card
+  then shows the chip's power draw (CPU + GPU + Neural Engine; not memory,
+  storage or the power supply) and switches low power mode (the power
+  meter's "low power: on/off"), and launches record the mean per machine.
 
 ## macOS VM hosts (robot mac)
 

@@ -42,6 +42,29 @@ class BuildCommandTest(unittest.TestCase):
         self.assertIn('source /opt/ros/lyrical/setup.bash', argv[2])
 
 
+class RemoteRsyncTest(unittest.TestCase):
+    '''A mac's own rsync (openrsync) refuses --info; Homebrew's GNU rsync
+    is used there when the agent reports it.'''
+
+    def options(self, info):
+        deploy = Deployer.__new__(Deployer)
+        return deploy.remoteRsyncOptions(types.SimpleNamespace(
+            state={'info': info}))
+
+    def test_linux_keeps_progress(self):
+        self.assertEqual(self.options({'platform': 'linux'}),
+                         ['--info=stats1,progress2'])
+
+    def test_mac_with_homebrew_rsync(self):
+        options = self.options({'platform': 'macos',
+                                'gnu_rsync': '/opt/homebrew/bin/rsync'})
+        self.assertIn('--rsync-path=/opt/homebrew/bin/rsync', options)
+        self.assertIn('--info=stats1,progress2', options)
+
+    def test_mac_with_openrsync_only(self):
+        self.assertEqual(self.options({'platform': 'macos'}), ['--stats'])
+
+
 class PixiStatusTest(unittest.TestCase):
 
     def test_manifest_matches_the_versioned_one(self):

@@ -100,6 +100,11 @@ STATS_CACHE_S = 1.0
 WIFI_CACHE_S = 15.0
 # Power: powermetrics (macOS, root) or Intel RAPL (Linux, if readable).
 POWERMETRICS = '/usr/bin/powermetrics'
+PMSET = '/usr/bin/pmset'
+HOMEBREW_RSYNC = '/opt/homebrew/bin/rsync'
+# Low power mode on/off, as the setup checklist's sudoers rule allows them
+LOW_POWER_COMMANDS = {True: [PMSET, '-a', 'lowpowermode', '1'],
+                      False: [PMSET, '-a', 'lowpowermode', '0']}
 POWER_INTERVAL_MS = 2000
 LOW_POWER_CACHE_S = 30.0
 RAPL_ENERGY = '/sys/class/powercap/intel-rapl:0/energy_uj'
@@ -107,9 +112,6 @@ RAPL_ENERGY = '/sys/class/powercap/intel-rapl:0/energy_uj'
 # set up from the manifest versioned in the workspace's repo.
 PIXI_MANIFEST_SOURCE = os.path.join('src', 'project', 'pixi', 'pixi.toml')
 SOCKETFILTERFW = '/usr/libexec/ApplicationFirewall/socketfilterfw'
-LIDAR_DRIVER_RELATIVE_PATH = os.path.join(
-    'install', 'multiscan_driver', 'lib', 'multiscan_driver',
-    'multiscan_driver')
 WIFI_COMMAND_TIMEOUT_S = 20.0
 COMMAND_TIMEOUT_S = 5.0
 
@@ -195,6 +197,10 @@ def systemInfo(daemon_started_s):
         'user': getpass.getuser(),
         'home': os.path.expanduser('~'),
         'platform': 'macos' if IS_MACOS else 'linux',
+        # A mac's own rsync is openrsync; deploys use Homebrew's GNU rsync
+        # when it's installed (brew install rsync)
+        'gnu_rsync': (HOMEBREW_RSYNC if IS_MACOS
+                      and os.access(HOMEBREW_RSYNC, os.X_OK) else None),
         'os': osDescription(),
         'kernel': platform.release(),
         'arch': platform.machine(),
@@ -327,11 +333,14 @@ class PowerSampler:
         self.low_power_checked_s = 0.0
         self.previous_energy = None  # (time_s, microjoules), RAPL
         self.started = False
+        self.can_set_low_power_mode = False
 
     def start(self):
         if self.started:
             return
         self.started = True
+        self.can_set_low_power_mode = IS_MACOS and all(
+            sudoAllows(argv) for argv in LOW_POWER_COMMANDS.values())
         if IS_MACOS and os.path.exists(POWERMETRICS) \
                 and sudoAllows([POWERMETRICS]):
             threading.Thread(target=self.readPowermetrics,
@@ -379,7 +388,23 @@ class PowerSampler:
             if self.watts is None and self.low_power_mode is None:
                 return None
             return {'watts': self.watts, 'source': self.source,
-                    'low_power_mode': self.low_power_mode}
+                    'low_power_mode': self.low_power_mode,
+                    'can_set_low_power_mode': self.can_set_low_power_mode}
+
+    def setLowPowerMode(self, enabled):
+        '''Switch macOS low power mode (pmset, allowed by the checklist's
+        sudoers rule); returns the mode now in effect.'''
+        if not IS_MACOS:
+            raise RuntimeError('low power mode is a macOS setting')
+        argv = ['sudo', '-n'] + LOW_POWER_COMMANDS[bool(enabled)]
+        completed = subprocess.run(argv, capture_output=True, text=True)
+        if completed.returncode != 0:
+            raise RuntimeError(
+                'pmset failed (%s): allow it in the setup checklist'
+                % (completed.stderr.strip() or completed.returncode))
+        self.low_power_mode = lowPowerMode()
+        self.low_power_checked_s = time.time()
+        return self.low_power_mode
 
 
 
@@ -1082,7 +1107,12 @@ def setupChecks(options):
                   'No ROS under /opt/ros: install it to build the '
                   'workspace.')
         if IS_MACOS:
-            firewall = driverFirewallCheck(root)
+            has_rsync = os.access(HOMEBREW_RSYNC, os.X_OK)
+            check('rsync', 'rsync (Homebrew)', 'ok' if has_rsync else 'todo',
+                  'Deploys use GNU rsync from Homebrew.' if has_rsync else
+                  'Only macOS\'s openrsync: deploys work, but without '
+                  'progress (brew install rsync).')
+            firewall = rosFirewallCheck(root)
             if firewall:
                 check(*firewall)
         built = os.path.exists(os.path.join(root, 'install', 'setup.sh'))
@@ -1093,11 +1123,15 @@ def setupChecks(options):
                   options['workspace'],
                   'is not built' if exists else 'does not exist'))
     if IS_MACOS and os.path.exists(POWERMETRICS):
-        allowed = sudoAllows([POWERMETRICS])
-        check('power-sudo', 'Power readings', 'ok' if allowed else 'optional',
-              'The card shows the chip\'s power draw (powermetrics).'
-              if allowed else 'powermetrics needs sudo: allow it without a '
-              'password to see the power draw on the card and in runs.')
+        allowed = sudoAllows([POWERMETRICS]) and all(
+            sudoAllows(argv) for argv in LOW_POWER_COMMANDS.values())
+        check('power-sudo', 'Power readings and low power mode',
+              'ok' if allowed else 'optional',
+              'The card shows the chip\'s power draw (powermetrics) and '
+              'switches low power mode (pmset).' if allowed else
+              'powermetrics and pmset need sudo: allow them without a '
+              'password to see the power draw and switch low power mode '
+              'from the card.')
     return checks
 
 
@@ -1123,31 +1157,81 @@ def pixiCheck(workspace, pixi):
             'ROS from the workspace\'s pixi environment.')
 
 
-def driverFirewallCheck(root):
-    '''The LiDAR driver needs an application firewall exception on macOS:
-    otherwise the sensor's UDP stream is dropped at the socket (no prompt
-    appears for a command-line binary). None if there's no driver build or
-    the firewall is off.'''
-    # The firewall goes by the executable's real path, and ignores
-    # symlinks (colcon --symlink-install links it into build/).
-    driver = os.path.realpath(os.path.join(root, LIDAR_DRIVER_RELATIVE_PATH))
-    if not os.path.exists(driver) or not os.path.exists(SOCKETFILTERFW):
+MACH_O_MAGICS = (b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf',
+                 b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca')
+# Programs from the pixi environment that lance launches run
+PIXI_ROS_PROGRAMS = ('bin/python3',
+                     'lib/foxglove_bridge/foxglove_bridge',
+                     'lib/robot_state_publisher/robot_state_publisher',
+                     'lib/joy/joy_node')
+
+
+def isMachO(path):
+    try:
+        with open(path, 'rb') as file:
+            return file.read(4) in MACH_O_MAGICS
+    except OSError:
+        return False
+
+
+def rosPrograms(root):
+    '''Real paths of the programs a native workspace runs that receive
+    network traffic: the workspace's executables (install/<pkg>/lib/<pkg>/,
+    which --symlink-install links into build/) and the environment's
+    Python, Foxglove bridge, robot_state_publisher and joy.'''
+    candidates = glob.glob(os.path.join(root, 'install', '*', 'lib', '*', '*'))
+    environment = os.path.join(root, '.pixi', 'envs', 'default')
+    candidates += [os.path.join(environment, path)
+                   for path in PIXI_ROS_PROGRAMS]
+    programs = []
+    for path in candidates:
+        real = os.path.realpath(path)
+        if os.path.isfile(real) and os.access(real, os.X_OK) \
+                and isMachO(real) and real not in programs:
+            programs.append(real)
+    return sorted(programs)
+
+
+def firewallAllowedApps():
+    '''Paths the application firewall allows incoming connections for.'''
+    allowed = set()
+    listing = (runCommand([SOCKETFILTERFW, '--listapps']) or '').splitlines()
+    for index, line in enumerate(listing):
+        if not re.match(r'^\s*\d+\s*:', line):
+            continue
+        following = listing[index + 1] if index + 1 < len(listing) else ''
+        if 'Allow incoming' in following:
+            allowed.add(line.split(':', 1)[1].strip())
+    return allowed
+
+
+def rosFirewallCheck(root):
+    '''With the macOS application firewall on, incoming UDP to programs it
+    doesn't allow is dropped at the socket (no prompt appears for a
+    command-line program): the LiDAR driver gets no scans, and DDS from the
+    mac's VM (run.sh --vm-link) never reaches the mac's nodes. None if
+    nothing is built or the firewall is off.'''
+    if not os.path.exists(SOCKETFILTERFW):
+        return None
+    programs = rosPrograms(root)
+    if not programs:
         return None
     state = runCommand([SOCKETFILTERFW, '--getglobalstate']) or ''
     if 'enabled' not in state:
         return None
-    allowed = False
-    listing = (runCommand([SOCKETFILTERFW, '--listapps']) or '').splitlines()
-    for index, line in enumerate(listing):
-        path = line.split(':', 1)[-1].strip()
-        if path == driver:
-            following = listing[index + 1] if index + 1 < len(listing) else ''
-            allowed = 'Allow incoming' in following
-    return ('driver-firewall', 'LiDAR driver firewall exception',
-            'ok' if allowed else 'todo',
-            'The firewall lets the multiScan driver receive scans.' if allowed
-            else 'The firewall is on and doesn\'t allow the multiScan '
-            'driver: its scans are dropped.')
+    allowed = firewallAllowedApps()
+    missing = [path for path in programs if path not in allowed]
+    title = 'Firewall exceptions for ROS programs'
+    if not missing:
+        return ('ros-firewall', title, 'ok',
+                'The firewall lets the %d ROS programs receive (LiDAR scans, '
+                'DDS from the VM).' % len(programs))
+    names = sorted({os.path.basename(path) for path in missing})
+    return ('ros-firewall', title, 'todo',
+            'The firewall drops incoming traffic for %s: the LiDAR driver '
+            'gets no scans and the VM\'s topics don\'t arrive.'
+            % (', '.join(names[:4]) + (' and %d more' % (len(names) - 4)
+                                       if len(names) > 4 else '')))
 
 
 
@@ -2638,6 +2722,7 @@ class Daemon:
             'share.status': self.methodShareStatus,
             'machine.survey': self.methodMachineSurvey,
             'setup.check': self.methodSetupCheck,
+            'power.set_low_power_mode': self.methodSetLowPowerMode,
             'share.up': self.methodShareUp,
             'share.down': self.methodShareDown,
             'machine.reboot': self.methodMachineReboot,
@@ -2793,6 +2878,13 @@ class Daemon:
     async def methodSetupCheck(self, session, params):
         return {'checks': await self.inThread(setupChecks, params),
                 'user': getpass.getuser()}
+
+    async def methodSetLowPowerMode(self, session, params):
+        sampler = self.sampler or StatsSampler()
+        mode = await self.inThread(sampler.power.setLowPowerMode,
+                                   params['enabled'])
+        self.last_stats_s = 0.0  # the next stats show the new mode
+        return {'low_power_mode': mode}
 
     async def methodMachineSurvey(self, session, params):
         stats = await self.currentStats()

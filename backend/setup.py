@@ -44,7 +44,11 @@ FIXES = {
         'sudo loginctl enable-linger "$(id -un)"\n'),
     'rsync': (
         'Install rsync (for deploying code)',
-        'sudo apt-get install -y rsync\n'),
+        'if [ "$(uname)" = Darwin ]; then\n'
+        '  /opt/homebrew/bin/brew install rsync\n'
+        'else\n'
+        '  sudo apt-get install -y rsync\n'
+        'fi\n'),
     'avahi': (
         'Answer to <hostname>.local (mDNS)',
         'sudo apt-get install -y avahi-daemon\n'
@@ -102,9 +106,11 @@ FIXES = {
         'Install QEMU and socat with Homebrew',
         '/opt/homebrew/bin/brew install qemu socat\n'),
     'power-sudo': (
-        'Let Orca read the power draw (powermetrics) without a password',
+        'Let Orca read the power draw and switch low power mode without a '
+        'password',
         'RULE="$(mktemp)"\n'
-        'echo "$(id -un) ALL=(root) NOPASSWD: /usr/bin/powermetrics" '
+        'echo "$(id -un) ALL=(root) NOPASSWD: /usr/bin/powermetrics, '
+        '/usr/bin/pmset -a lowpowermode 0, /usr/bin/pmset -a lowpowermode 1" '
         '> "$RULE"\n'
         'sudo visudo -cf "$RULE"\n'
         'sudo install -o root -g wheel -m 0440 "$RULE" '
@@ -125,15 +131,24 @@ WORKSPACE_FIXES = {
         '[ -f src/project/pixi/pixi.lock ] && cp src/project/pixi/pixi.lock '
         'pixi.lock\n'
         '"$PIXI" install\n'),
-    'driver-firewall': (
-        'Allow the multiScan driver through the macOS firewall',
-        '# the real file: the firewall ignores symlinks (--symlink-install)\n'
-        'DRIVER="$(readlink -f "$WORKSPACE/install/multiscan_driver/lib/'
-        'multiscan_driver/multiscan_driver")"\n'
-        'sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add '
-        '"$DRIVER"\n'
-        'sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp '
-        '"$DRIVER"\n'),
+    'ros-firewall': (
+        'Let the ROS programs through the macOS firewall',
+        # the same programs as the agent's check (rosPrograms); real paths:
+        # the firewall ignores symlinks (--symlink-install)
+        'FIREWALL=/usr/libexec/ApplicationFirewall/socketfilterfw\n'
+        'ENVIRONMENT="$WORKSPACE/.pixi/envs/default"\n'
+        'for program in "$WORKSPACE"/install/*/lib/*/* '
+        '"$ENVIRONMENT/bin/python3" '
+        '"$ENVIRONMENT/lib/foxglove_bridge/foxglove_bridge" '
+        '"$ENVIRONMENT/lib/robot_state_publisher/robot_state_publisher" '
+        '"$ENVIRONMENT/lib/joy/joy_node"; do\n'
+        '  real="$(readlink -f "$program")" || continue\n'
+        '  [ -f "$real" ] && [ -x "$real" ] || continue\n'
+        '  file -b "$real" | grep -q Mach-O || continue\n'
+        '  sudo "$FIREWALL" --add "$real" > /dev/null\n'
+        '  sudo "$FIREWALL" --unblockapp "$real" > /dev/null\n'
+        '  echo "allowed $real"\n'
+        'done\n'),
 }
 # Fixed elsewhere in the app.
 LINK_FIXES = {'workspace': ('Deploy', '#/deploy')}

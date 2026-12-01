@@ -86,12 +86,13 @@ function postReconnect(machineId) {
 }
 
 
-function Meter({ label, value, detail, percent, warnAt = 70, badAt = 90 }) {
+function Meter({ label, value, detail, percent, action, warnAt = 70,
+                 badAt = 90 }) {
     return html`
         <div class="meter">
             <div class="label">${label}</div>
             <div class="value">${value}</div>
-            <div class="caption">${detail || '\u00a0'}</div>
+            ${action || html`<div class="caption">${detail || '\u00a0'}</div>`}
             ${percent != null && html`
                 <div class="bar"><div class=${levelFor(percent, warnAt, badAt)}
                     style=${`width: ${Math.min(100, percent)}%`}></div></div>`}
@@ -101,7 +102,9 @@ function Meter({ label, value, detail, percent, warnAt = 70, badAt = 90 }) {
 
 // --- Machine card sections ---------------------------------------------------
 
-function ConnectionRow({ connection, info }) {
+function ConnectionRow({ connection, info, stats }) {
+    // With a power reading, power takes the uptime meter's place
+    const uptime = stats && stats.power ? stats.uptime_s : null;
     return html`
         <div class="connection-row">
             <span class="item"><span class="mono">${connection.route === 'local'
@@ -111,6 +114,8 @@ function ConnectionRow({ connection, info }) {
                     connection.rtt_ms)}</b></span>
                 <span class="item">clock <b>${formatOffset(
                     connection.clock_offset_ms)}</b></span>`}
+            ${uptime != null && html`<span class="item">up <b>${
+                formatDuration(uptime)}</b></span>`}
             ${info && html`<span class="item faint">${
                 `${info.os} · ${info.arch}`}</span>`}
             ${connection.update_pending && html`
@@ -118,7 +123,7 @@ function ConnectionRow({ connection, info }) {
         </div>`;
 }
 
-function Meters({ stats, info }) {
+function Meters({ stats, info, machineId }) {
     const memoryPercent = stats.memory_total_bytes
         ? 100 * stats.memory_used_bytes / stats.memory_total_bytes : null;
     const numCpus = info ? info.num_cpus : null;
@@ -136,12 +141,18 @@ function Meters({ stats, info }) {
                 percent=${load != null && numCpus ? 100 * load / numCpus : null}
                 detail=${stats.temperature_c != null
                     ? `${stats.temperature_c.toFixed(0)}°C` : '1 min avg'} />
-            <${Meter} label="Uptime" value=${formatDuration(stats.uptime_s)}
-                detail="since boot" />
-            ${stats.power && html`<${Meter} label="Power"
-                value=${stats.power.watts == null ? '–'
-                    : `${stats.power.watts.toFixed(1)} W`}
-                detail=${powerDetail(stats.power)} />`}
+            ${stats.power ? html`<${Meter} label="Power"
+                    value=${stats.power.watts == null ? '–'
+                        : `${stats.power.watts.toFixed(
+                            stats.power.watts < 1 ? 2 : 1)} W`}
+                    detail=${powerDetail(stats.power)}
+                    action=${stats.power.can_set_low_power_mode
+                        && stats.power.low_power_mode != null
+                        && html`<${LowPowerToggle} machineId=${machineId}
+                            isOn=${stats.power.low_power_mode} />`} />`
+                : html`<${Meter} label="Uptime"
+                    value=${formatDuration(stats.uptime_s)}
+                    detail="since boot" />`}
         </div>`;
 }
 
@@ -149,13 +160,37 @@ function Meters({ stats, info }) {
  * the CPU package on Linux; low power mode slows everything ~1.7x. */
 function powerDetail(power) {
     const parts = [];
-    if (power.low_power_mode === true) parts.push('low power mode');
-    else if (power.low_power_mode === false) parts.push('normal power');
+    if (power.low_power_mode === true) parts.push('low power');
     if (power.watts == null && power.low_power_mode != null)
         parts.push('no reading');
     else if (power.source === 'rapl') parts.push('CPU package');
-    else if (power.source === 'powermetrics') parts.push('chip');
+    else if (power.source === 'powermetrics') parts.push('whole chip');
     return parts.join(' · ');
+}
+
+/* macOS low power mode: about half the power, ~1.7x slower processing. */
+function LowPowerToggle({ machineId, isOn }) {
+    const [isBusy, setIsBusy] = useState(false);
+    const [error, setError] = useState(null);
+    async function toggle() {
+        setIsBusy(true);
+        setError(null);
+        try {
+            await postJson(`/api/machines/${encodeURIComponent(machineId)}`
+                + '/power/low-power', { enabled: !isOn });
+        } catch (failure) {
+            setError(failure.message);
+        }
+        setIsBusy(false);
+    }
+    return html`
+        <button class="caption caption-toggle ${isOn ? 'on' : ''} ${
+            error ? 'failed' : ''}" onClick=${toggle} disabled=${isBusy}
+            title=${error || `macOS low power mode is ${isOn ? 'on' : 'off'}:
+                about half the power, every stage about 1.7x slower. Click to
+                turn it ${isOn ? 'off' : 'on'}.`}>
+            ${isBusy ? 'switching…' : `low power: ${isOn ? 'on' : 'off'}`}
+        </button>`;
 }
 
 function wifiSummary(wifi) {
@@ -772,7 +807,8 @@ export function MachineCard({ entry, machinesById, reference, now }) {
                     Restart</button>`}
             </header>
             <${RestartStatus} restart=${entry.restart} />
-            <${ConnectionRow} connection=${connection} info=${info} />
+            <${ConnectionRow} connection=${connection} info=${info}
+                stats=${stats} />
             <${OfflineNotice} machineId=${machine.id} connection=${connection}
                 now=${now} />
             ${!isOnline && html`<${LastSeen} addresses=${entry.addresses}
@@ -787,7 +823,8 @@ function CardBody({ entry, guestEntry, reference, now }) {
     const { machine, connection, info, stats, workspace, vm } = entry;
     const isOnline = connection.state === 'online';
     return html`
-            ${stats && html`<${Meters} stats=${stats} info=${info} />`}
+            ${stats && html`<${Meters} stats=${stats} info=${info}
+                machineId=${machine.id} />`}
             ${stats && html`<${NetworkSection} stats=${stats} />`}
             ${machine.workspace && html`<${WorkspaceSection}
                 path=${machine.workspace} workspace=${workspace}

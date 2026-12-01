@@ -48,6 +48,11 @@ class SetupTest(unittest.TestCase):
         body = FIXES['power-sudo'][1]
         self.assertIn('visudo -cf', body)
         self.assertIn('NOPASSWD: /usr/bin/powermetrics', body)
+        # pmset only for switching low power mode, not any pmset setting
+        self.assertIn('/usr/bin/pmset -a lowpowermode 0', body)
+        self.assertIn('/usr/bin/pmset -a lowpowermode 1', body)
+        self.assertNotIn('/usr/bin/pmset,', body)
+        self.assertNotIn('/usr/bin/pmset "', body)
         self.assertIn('-m 0440', body)
 
     def test_workspace_fix_gets_the_machine_workspace(self):
@@ -66,7 +71,7 @@ class SetupTest(unittest.TestCase):
         self.assertIn('src/project/pixi/pixi.toml', written['content'])
         link.machine.workspace = '~/lance ws; rm -rf /'
         with self.assertRaises(PlanError):
-            asyncio.run(Setup(orca).fixCommand(link, 'driver-firewall'))
+            asyncio.run(Setup(orca).fixCommand(link, 'ros-firewall'))
 
     def test_inventory_roles(self):
         machine = parseMachine({'id': 'robot', 'setup': ['can']}, 'test')

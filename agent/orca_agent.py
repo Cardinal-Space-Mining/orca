@@ -1221,17 +1221,28 @@ def rosFirewallCheck(root):
         return None
     allowed = firewallAllowedApps()
     missing = [path for path in programs if path not in allowed]
+    # The sudoers rule the fix installs lets build.sh allow programs a build
+    # adds (exceptions survive rebuilds, but not new programs)
+    real_root = os.path.realpath(root)
+    automatic = sudoAllows([SOCKETFILTERFW, '--add',
+                            os.path.join(real_root, 'build', 'program')])
     title = 'Firewall exceptions for ROS programs'
-    if not missing:
+    if not missing and automatic:
         return ('ros-firewall', title, 'ok',
                 'The firewall lets the %d ROS programs receive (LiDAR scans, '
-                'DDS from the VM).' % len(programs))
+                'DDS from the VM); builds allow new ones.'
+                % len(programs))
+    if not missing:
+        return ('ros-firewall', title, 'todo',
+                'The %d ROS programs are allowed now; the fix also lets '
+                'builds allow programs they add.' % len(programs))
     names = sorted({os.path.basename(path) for path in missing})
     return ('ros-firewall', title, 'todo',
             'The firewall drops incoming traffic for %s: the LiDAR driver '
-            'gets no scans and the VM\'s topics don\'t arrive.'
+            'gets no scans and the VM\'s topics don\'t arrive.%s'
             % (', '.join(names[:4]) + (' and %d more' % (len(names) - 4)
-                                       if len(names) > 4 else '')))
+                                       if len(names) > 4 else ''),
+               ' Build again, or run the fix.' if automatic else ''))
 
 
 

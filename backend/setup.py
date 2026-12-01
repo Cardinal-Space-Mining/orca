@@ -132,23 +132,24 @@ WORKSPACE_FIXES = {
         'pixi.lock\n'
         '"$PIXI" install\n'),
     'ros-firewall': (
-        'Let the ROS programs through the macOS firewall',
-        # the same programs as the agent's check (rosPrograms); real paths:
-        # the firewall ignores symlinks (--symlink-install)
+        'Let the ROS programs through the macOS firewall, now and after '
+        'every build',
+        # 1. a sudoers rule: socketfilterfw --add / --unblockapp for paths in
+        #    this workspace only, so build.sh can allow programs a build adds
         'FIREWALL=/usr/libexec/ApplicationFirewall/socketfilterfw\n'
-        'ENVIRONMENT="$WORKSPACE/.pixi/envs/default"\n'
-        'for program in "$WORKSPACE"/install/*/lib/*/* '
-        '"$ENVIRONMENT/bin/python3" '
-        '"$ENVIRONMENT/lib/foxglove_bridge/foxglove_bridge" '
-        '"$ENVIRONMENT/lib/robot_state_publisher/robot_state_publisher" '
-        '"$ENVIRONMENT/lib/joy/joy_node"; do\n'
-        '  real="$(readlink -f "$program")" || continue\n'
-        '  [ -f "$real" ] && [ -x "$real" ] || continue\n'
-        '  file -b "$real" | grep -q Mach-O || continue\n'
-        '  sudo "$FIREWALL" --add "$real" > /dev/null\n'
-        '  sudo "$FIREWALL" --unblockapp "$real" > /dev/null\n'
-        '  echo "allowed $real"\n'
-        'done\n'),
+        'REAL_WORKSPACE="$(cd "$WORKSPACE" && pwd -P)"\n'
+        'RULE="$(mktemp)"\n'
+        # (--remove clears stale entries; it only makes the firewall
+        # stricter)
+        'echo "$(id -un) ALL=(root) NOPASSWD: $FIREWALL --add '
+        '$REAL_WORKSPACE/*, $FIREWALL --unblockapp $REAL_WORKSPACE/*, '
+        '$FIREWALL --remove *" > "$RULE"\n'
+        'sudo visudo -cf "$RULE"\n'
+        'sudo install -o root -g wheel -m 0440 "$RULE" '
+        '/etc/sudoers.d/orca-firewall\n'
+        'rm -f "$RULE"\n'
+        # 2. allow what is built now (the same script build.sh runs)
+        'bash "$WORKSPACE/src/project/pixi/allow_firewall.sh" "$WORKSPACE"\n'),
 }
 # Fixed elsewhere in the app.
 LINK_FIXES = {'workspace': ('Deploy', '#/deploy')}

@@ -114,10 +114,12 @@ environment at the workspace root. Give the mac a `workspace` in
   no scans, and DDS from the mac's VM (`run.sh --vm-link`, the split robot)
   never reaches the mac's nodes. The fix allows the workspace's executables
   and the environment's Python, Foxglove bridge, robot_state_publisher and
-  joy, by real path (the firewall ignores symlinks). A build that changes a
-  program drops its exception (the firewall notices the file changed), as
-  do new programs: run the fix again after building; the item shows which
-  programs are missing.
+  joy, by real path (the firewall ignores symlinks), and installs a sudoers
+  rule (`socketfilterfw --add`/`--unblockapp` for paths in the workspace,
+  and `--remove`) so `build.sh` gives programs a build adds their exception
+  by itself. Exceptions survive rebuilds. A stale entry for a program of the
+  same name (an old workspace) keeps the firewall from adding the new path;
+  the build removes those.
 - **rsync (Homebrew):** `brew install rsync`. macOS's own rsync is openrsync,
   which can't show a push's progress; Orca uses Homebrew's GNU rsync on a
   mac when it's installed.

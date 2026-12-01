@@ -55,6 +55,17 @@ class SetupTest(unittest.TestCase):
         self.assertNotIn('/usr/bin/pmset "', body)
         self.assertIn('-m 0440', body)
 
+    def test_firewall_rule_is_limited_to_the_workspace(self):
+        body = WORKSPACE_FIXES['ros-firewall'][1]
+        self.assertIn('visudo -cf', body)
+        self.assertIn('-m 0440', body)
+        self.assertIn('$FIREWALL --add $REAL_WORKSPACE/*', body)
+        self.assertIn('$FIREWALL --unblockapp $REAL_WORKSPACE/*', body)
+        self.assertNotIn('NOPASSWD: ALL', body)
+        self.assertNotIn('$FIREWALL *', body)
+        self.assertNotIn('--add *', body)
+        self.assertNotIn('--unblockapp *', body)
+
     def test_workspace_fix_gets_the_machine_workspace(self):
         link = types.SimpleNamespace(machine=types.SimpleNamespace(
             workspace='~/lance-ws', label='mac'))

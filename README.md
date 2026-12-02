@@ -90,6 +90,11 @@ entry for you:
    fingerprints with the machine's own and trust them (it warns when another
    machine has the same key, as cloned VMs do), and install your SSH key if
    the machine doesn't accept it yet (a terminal asks for the password once).
+   Or make the device **another address of a known machine**: Orca checks its
+   host key against the one trusted for that machine (or offers the machine
+   it does match), then adds the address as that machine's last route, in
+   the machines file the machine comes from. The map's device panel has the
+   same choice.
 3. **Review**: it connects once and fills in the entry from what it finds: its
    addresses (the reachable ones), the workspace, csm-vm on a mac, and the
    lance config constants that hold its address. Save it to the team file or

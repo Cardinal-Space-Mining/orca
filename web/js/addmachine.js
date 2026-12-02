@@ -278,7 +278,7 @@ function FindStep({ state, onChoose }) {
 
 // --- Step 2: connect ---------------------------------------------------------
 
-function HostKeyCheck({ check, state }) {
+function HostKeyCheck({ check, state, onAddRoute }) {
     if (!check) return null;
     return html`
         <div class="compare-box key-check">
@@ -301,13 +301,18 @@ function HostKeyCheck({ check, state }) {
                 cloned from it (cloned VMs keep their original's keys:
                 regenerate them on the clone with${' '}<span class="mono">sudo
                 rm /etc/ssh/ssh_host_* && sudo dpkg-reconfigure
-                openssh-server</span>).</div>`}
+                openssh-server</span>).
+                ${onAddRoute && html`<div class="button-row"><button
+                    class="button small" onClick=${() => onAddRoute(
+                        check.same_key_as[0])}>${`Add as an address of ${
+                        machineLabel(state, check.same_key_as[0])}`}
+                    </button></div>`}</div>`}
             <pre class="mono fingerprints">${check.fingerprints.join('\n')}
                 </pre>
         </div>`;
 }
 
-function ConnectStep({ state, target, onReady, onBack }) {
+function ConnectStep({ state, target, onReady, onBack, onAddRoute }) {
     const [id, setId] = useState(() => suggestId(target.hostname));
     const [label, setLabel] = useState(
         () => (target.hostname || '').split('.')[0]);
@@ -379,7 +384,8 @@ function ConnectStep({ state, target, onReady, onBack }) {
                     || !!busy} onClick=${checkKey}>${busy === 'key'
                         ? 'Checking…' : 'Check host key'}</button></div>
         </div>
-        <${HostKeyCheck} check=${check} state=${state} />
+        <${HostKeyCheck} check=${check} state=${state}
+            onAddRoute=${onAddRoute} />
         ${check && check.status !== 'different' && html`
             <div class="button-row">
                 <button class="button primary" disabled=${!!busy}
@@ -408,6 +414,110 @@ function ConnectStep({ state, target, onReady, onBack }) {
         <div class="button-row">
             <button class="link-button" onClick=${onBack}>← Pick another
                 machine</button>
+        </div>`;
+}
+
+
+// --- Step 2, the other way: another address of a known machine --------------
+
+// Machines it could be, likeliest first: offline ones (the reason to add an
+// address), then the rest; never this laptop.
+function routeCandidates(state) {
+    return state.machines.filter((entry) => !entry.machine.is_local)
+        .sort((a, b) => (a.connection.state === 'online')
+            - (b.connection.state === 'online'));
+}
+
+function AddRouteStep({ state, target, onBack, onDone }) {
+    const candidates = routeCandidates(state);
+    const [machineId, setMachineId] = useState(() => target.machine_id
+        || (candidates.length ? candidates[0].machine.id : ''));
+    const [check, setCheck] = useState(null);
+    const [error, setError] = useState(null);
+    const [busy, setBusy] = useState(null);
+    const request = { machine_id: machineId, address: target.address,
+        port: target.port || null, via: target.via || null };
+    const label = machineLabel(state, machineId);
+
+    async function step(name, action) {
+        setBusy(name);
+        setError(null);
+        try {
+            await action();
+        } catch (failure) {
+            setError(failure.message);
+        }
+        setBusy(null);
+    }
+    const checkKey = () => step('check', async () => {
+        setCheck(await postJson('/api/discovery/route-check', request));
+    });
+    const add = () => step('add', async () => {
+        const saved = await postJson('/api/discovery/add-route',
+            { ...request, fingerprints: check.fingerprints });
+        onDone({ machineId, address: target.address, scope: saved.scope });
+    });
+
+    return html`
+        <p class="muted">${`Adding ${target.address}`}${target.via
+            ? ` (through ${machineLabel(state, target.via)})` : ''}${
+            target.mac ? `, MAC ${target.mac}` : ''} as another address of a
+            machine in the inventory. It's tried after the machine's other
+            routes.</p>
+        <div class="fields">
+            <label class="field">
+                <span>Machine</span>
+                <select class="input" value=${machineId}
+                    onChange=${(event) => { setMachineId(event.target.value);
+                        setCheck(null); }}>
+                    ${candidates.map((entry) => html`<option
+                        value=${entry.machine.id}>${entry.machine.label}${
+                        entry.connection.state === 'online' ? ''
+                            : ` (${entry.connection.state})`}</option>`)}
+                </select>
+            </label>
+            <div class="field"><span>${' '}</span>
+                <button class="button" disabled=${!machineId || !!busy}
+                    onClick=${checkKey}>${busy === 'check' ? 'Checking…'
+                        : 'Check it is that machine'}</button></div>
+        </div>
+        ${check && html`<div class="compare-box key-check">
+            ${check.status === 'trusted' && html`<p><span class="pill good">
+                same machine</span> Its host key is the one trusted for
+                ${` ${label}`} (<span class="mono">${check.name}</span>).</p>`}
+            ${check.status === 'unknown' && html`<p>No host key is trusted for
+                ${` ${label}`} yet, so this can't be checked. Compare these
+                with the machine's own (<span class="mono">ssh-keygen -lf
+                /etc/ssh/ssh_host_ed25519_key.pub</span> on it) before
+                trusting them as <span class="mono">${` ${check.name}`}</span>.
+                </p>`}
+            ${check.status === 'different' && html`<div class="error-banner">
+                ${`This isn't ${label}: its host key differs from the one
+                trusted as ${check.name}.`}${check.same_key_as.length
+                    ? ` It has ${machineLabel(state, check.same_key_as[0])}'s
+                        key.` : ''}
+                ${check.same_key_as.length > 0 && html`<div class="button-row">
+                    <button class="button small" onClick=${() => {
+                        setMachineId(check.same_key_as[0]);
+                        setCheck(null);
+                    }}>${`Use ${machineLabel(state, check.same_key_as[0])}`}
+                    </button></div>`}</div>`}
+            ${check.status !== 'trusted' && html`<pre class="mono
+                fingerprints">${check.fingerprints.join('\n')}</pre>`}
+            ${check.exists && html`<p class="faint">It's already one of
+                ${` ${label}`}'s routes.</p>`}
+        </div>`}
+        ${check && check.status !== 'different' && !check.exists && html`
+            <div class="button-row">
+                <button class="button primary" disabled=${!!busy}
+                    onClick=${add}>${busy === 'add' ? 'Adding…'
+                        : check.status === 'unknown' ? 'Trust and add address'
+                            : 'Add address'}</button>
+            </div>`}
+        ${error && html`<div class="error-banner">${error}</div>`}
+        <div class="button-row">
+            <button class="link-button" onClick=${onBack}>← Pick another
+                device</button>
         </div>`;
 }
 
@@ -554,11 +664,22 @@ export function AddMachineView({ state }) {
     const [target, setTarget] = useState(initial);
     const [probe, setProbe] = useState(null);
     const [saved, setSaved] = useState(null);
+    // "machine": a new machine; "route": another address of a known one
+    const [mode, setMode] = useState(
+        () => (initial && initial.mode) || 'machine');
+    const [routeAdded, setRouteAdded] = useState(null);
 
     function choose(chosen) {
         setTarget(chosen);
+        setMode(chosen.mode || 'machine');
         setStep('connect');
     }
+    function addAsRoute(machineId) {
+        setTarget({ ...target, machine_id: machineId });
+        setMode('route');
+    }
+    const routeEntry = routeAdded && state.machines.find((entry) =>
+        entry.machine.id === routeAdded.machineId);
     const guests = saved && probe && (probe.survey.vm_guests || []);
     const savedEntry = saved && state.machines.find((entry) =>
         entry.machine.id === saved.id);
@@ -575,19 +696,49 @@ export function AddMachineView({ state }) {
         <section class="panel">
             ${step === 'find' && html`<${FindStep} state=${state}
                 onChoose=${choose} />`}
-            ${step === 'connect' && html`<${ConnectStep} key=${
-                target.address} state=${state} target=${target}
+            ${step === 'connect' && html`<div class="segmented">${[
+                ['machine', 'A new machine'],
+                ['route', 'Another address of a known machine']].map(
+                ([id, label]) => html`<button class=${mode === id
+                    ? 'active' : ''} onClick=${() => setMode(id)}>${label}
+                    </button>`)}</div>`}
+            ${step === 'connect' && mode === 'machine' && html`<${ConnectStep}
+                key=${target.address} state=${state} target=${target}
                 onBack=${() => setStep('find')}
+                onAddRoute=${addAsRoute}
                 onReady=${(request, result) => {
                     setProbe(result);
                     setStep('review');
                 }} />`}
+            ${step === 'connect' && mode === 'route' && html`<${AddRouteStep}
+                key=${`${target.address} ${target.machine_id || ''}`}
+                state=${state} target=${target}
+                onBack=${() => setStep('find')}
+                onDone=${(added) => {
+                    setRouteAdded(added);
+                    setStep('done');
+                }} />`}
+            ${step === 'done' && routeAdded && html`
+                <p>${`${routeAdded.address} is now a route of ${machineLabel(
+                    state, routeAdded.machineId)} (saved in the ${
+                    routeAdded.scope === 'project' ? 'team' : 'your'}
+                    machines file)`}${routeEntry ? html`${', which is '}<${
+                    StatusDot} state=${routeEntry.connection.state} />${
+                    ` ${routeEntry.connection.state}`}` : ''}.</p>
+                <div class="button-row">
+                    <a class="button" href="#/machines">Back to machines</a>
+                    <button class="button" onClick=${() => {
+                        setTarget(null);
+                        setRouteAdded(null);
+                        setStep('find');
+                    }}>Add another</button>
+                </div>`}
             ${step === 'review' && html`<${ReviewStep} probe=${probe}
                 onSaved=${(entry) => {
                     setSaved(entry);
                     setStep('done');
                 }} />`}
-            ${step === 'done' && html`
+            ${step === 'done' && saved && html`
                 <p>${saved.label} is in the inventory${savedEntry
                     ? html`${' and '}<${StatusDot}
                         state=${savedEntry.connection.state} />${

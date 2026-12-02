@@ -738,6 +738,10 @@ function DevicePanel({ device, state, now, onSelect }) {
                 address: device.address, hostname: device.names[0],
                 mac: device.mac })}><${Icon} name="plus" size=${14} />
                 ${' '}Add as a machine</button>
+            <button class="button" onClick=${() => startAddMachine({
+                address: device.address, hostname: device.names[0],
+                mac: device.mac, mode: 'route' })}>Add as an address of a
+                machine</button>
         </div>`}`;
 }
 

@@ -53,6 +53,10 @@ Small HTTP server for Orca's web interface (standard library only).
     POST /api/discovery/probe               the same + {"id", "label"}:
                                             connect once, suggest an entry
     POST /api/discovery/add                 {"scope", "entry"}
+    POST /api/discovery/route-check         {"machine_id", "address", "port",
+                                            "via"}: is it that machine?
+    POST /api/discovery/add-route           the same + {"fingerprints"} when
+                                            its key is unknown: add the route
     POST /api/machines/<id>/terminals/<t>/input|resize|close
     GET  /api/settings, POST /api/settings  Orca settings (competition
                                             mode, budget, startup)
@@ -495,6 +499,10 @@ class HttpServer:
             return await discovery.probe(body)
         if action == 'add':
             return await discovery.add(body.get('scope'), body['entry'])
+        if action == 'route-check':
+            return await discovery.routeCheck(body)
+        if action == 'add-route':
+            return await discovery.addRoute(body)
         return None
 
     async def answerTerminal(self, request: Request, machine_id: str,

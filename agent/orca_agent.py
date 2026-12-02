@@ -31,6 +31,7 @@ import codecs
 import collections
 import ctypes
 import fcntl
+import fnmatch
 import getpass
 import glob
 import hashlib
@@ -107,6 +108,8 @@ LOW_POWER_COMMANDS = {True: [PMSET, '-a', 'lowpowermode', '1'],
                       False: [PMSET, '-a', 'lowpowermode', '0']}
 POWER_INTERVAL_MS = 2000
 LOW_POWER_CACHE_S = 30.0
+# While a power permission is missing, look for its sudo rule this often
+POWER_PERMISSION_RECHECK_S = 30.0
 RAPL_ENERGY = '/sys/class/powercap/intel-rapl:0/energy_uj'
 # Native macOS workspaces: ROS from a pixi environment at the workspace root,
 # set up from the manifest versioned in the workspace's repo.
@@ -332,17 +335,27 @@ class PowerSampler:
         self.low_power_mode = None
         self.low_power_checked_s = 0.0
         self.previous_energy = None  # (time_s, microjoules), RAPL
-        self.started = False
         self.can_set_low_power_mode = False
+        self.is_reading = False  # the powermetrics thread is running
+        self.permissions_checked_s = None
 
     def start(self):
-        if self.started:
+        '''Check the sudo rules this needs, and start reading powermetrics
+        once allowed. Rechecked while something is missing, so a rule the
+        setup checklist adds later works without restarting the agent.'''
+        if not IS_MACOS:
             return
-        self.started = True
-        self.can_set_low_power_mode = IS_MACOS and all(
+        now = time.time()
+        if self.permissions_checked_s is not None and (
+                now - self.permissions_checked_s < POWER_PERMISSION_RECHECK_S
+                or (self.can_set_low_power_mode and self.is_reading)):
+            return
+        self.permissions_checked_s = now
+        self.can_set_low_power_mode = all(
             sudoAllows(argv) for argv in LOW_POWER_COMMANDS.values())
-        if IS_MACOS and os.path.exists(POWERMETRICS) \
+        if not self.is_reading and os.path.exists(POWERMETRICS) \
                 and sudoAllows([POWERMETRICS]):
+            self.is_reading = True
             threading.Thread(target=self.readPowermetrics,
                              daemon=True).start()
 
@@ -353,6 +366,7 @@ class PowerSampler:
             process = subprocess.Popen(command, stdout=subprocess.PIPE,
                                        stderr=subprocess.DEVNULL, text=True)
         except OSError:
+            self.is_reading = False
             return
         pattern = re.compile(r'^Combined Power.*:\s*([\d.]+)\s*mW')
         for line in process.stdout:
@@ -363,6 +377,7 @@ class PowerSampler:
                     self.source = 'powermetrics'
         with self.lock:
             self.watts = None
+        self.is_reading = False
 
     def raplWatts(self):
         text = readText(RAPL_ENERGY)
@@ -963,11 +978,86 @@ def rebootMachine(check_only=False):
     return {'ok': True}
 
 
+SUDO_LIST_HEADER = re.compile(r'^User \S+ may run the following commands')
+SUDO_RULE = re.compile(r'^\(([^)]*)\)\s*(.*)$')
+SUDO_TAG = re.compile(r'^([A-Z_]+):\s*')
+SUDO_RULES_CACHE_S = 2.0
+sudo_rules_cache = [0.0, None]  # [time read, rules]
+
+
+def parseSudoRules(listing):
+    """The (nopasswd, command pattern) rules for running commands as root,
+    in order, from `sudo -l` output. A tag (NOPASSWD:, PASSWD:, ...)
+    applies to the commands after it in the same entry."""
+    rules = []
+    is_listing = False
+    for line in listing.splitlines():
+        if SUDO_LIST_HEADER.match(line):
+            is_listing = True
+            continue
+        match = SUDO_RULE.match(line.strip()) if is_listing else None
+        if not match:
+            continue
+        runas_users = {user.strip() for user
+                       in match.group(1).split(':')[0].split(',')}
+        if not runas_users & {'ALL', 'root'}:
+            continue
+        nopasswd = False
+        for command in re.split(r'(?<!\\),\s*', match.group(2)):
+            tag = SUDO_TAG.match(command)
+            while tag:
+                if tag.group(1) in ('NOPASSWD', 'PASSWD'):
+                    nopasswd = tag.group(1) == 'NOPASSWD'
+                command = command[tag.end():]
+                tag = SUDO_TAG.match(command)
+            command = command.strip().replace('\\,', ',').replace('\\:', ':')
+            if command:
+                rules.append((nopasswd, command))
+    return rules
+
+
+def sudoRuleMatches(pattern, argv):
+    """Whether a sudoers command pattern covers argv: ALL, a path alone
+    (any arguments), or a path with arguments (sudo's wildcards)."""
+    if pattern == 'ALL':
+        return True
+    path, _, arguments = pattern.partition(' ')
+    if not fnmatch.fnmatchcase(argv[0], path):
+        return False
+    if not arguments:
+        return True
+    if arguments == '""':
+        return len(argv) == 1
+    return fnmatch.fnmatchcase(' '.join(argv[1:]), arguments)
+
+
+def sudoRules():
+    now = time.time()
+    if sudo_rules_cache[1] is None \
+            or now - sudo_rules_cache[0] > SUDO_RULES_CACHE_S:
+        try:
+            completed = subprocess.run(['sudo', '-n', '-l'],
+                                       capture_output=True, text=True,
+                                       timeout=10)
+            listing = completed.stdout if completed.returncode == 0 else ''
+        except (OSError, subprocess.TimeoutExpired):
+            listing = ''
+        sudo_rules_cache[:] = [now, parseSudoRules(listing)]
+    return sudo_rules_cache[1]
+
+
 def sudoAllows(argv):
-    """True if sudo runs this command without asking for a password."""
-    completed = subprocess.run(['sudo', '-n', '-l'] + list(argv),
-                               capture_output=True, text=True)
-    return completed.returncode == 0
+    """True if sudo runs this command as root without asking for a
+    password. `sudo -n -l COMMAND` can't tell: once any rule is NOPASSWD,
+    it answers without a password for anything the usual "(ALL) ALL"
+    admin rule permits, password or not. So read the rules: the last one
+    that matches decides, as in sudoers."""
+    allowed = False
+    for nopasswd, pattern in sudoRules():
+        negated = pattern.startswith('!')
+        if sudoRuleMatches(pattern.lstrip('!'), list(argv)):
+            allowed = nopasswd and not negated
+    return allowed
 
 
 def eeeInterfaces():

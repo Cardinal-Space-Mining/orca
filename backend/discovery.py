@@ -214,7 +214,9 @@ class Discovery:
         '''Install this laptop's SSH key on the machine (ssh-copy-id asks for
         the account's password in a terminal), creating a key first if there
         is none.'''
-        route = self.route(request)
+        return self.keyCommandFor(self.route(request))
+
+    def keyCommandFor(self, route: Route) -> list:
         # ssh's options without "ssh -T", as option/value pairs, minus
         # BatchMode: ssh-copy-id has to ask for the password.
         arguments = sshBaseCommand(route, self.orca.jumpRouteFor)[2:]

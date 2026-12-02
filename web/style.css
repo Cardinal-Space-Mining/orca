@@ -1705,6 +1705,7 @@ body.is-resizing .terminal-view { opacity: 0.85; }
     min-height: 34px; }
 .map-addresses > span { display: inline-flex; align-items: center; gap: 6px;
     color: var(--text-muted); white-space: nowrap; }
+.map-addresses > .map-key-rejected { color: var(--warn-text); font-weight: 600; }
 .map-box-foot { margin-top: auto; display: flex; flex-wrap: wrap;
     align-items: center; gap: 6px; font-size: 12px; }
 .map-box-foot .pill { font-size: 10.5px; padding: 1px 7px; }

@@ -31,6 +31,12 @@ on macOS System Settings → General → Sharing → Remote Login.
    ssh-keygen -t ed25519            # on the laptop, if it has no key yet
    ssh-copy-id lance@10.11.11.15    # once per machine, any of its addresses
    ```
+   Orca can do this too. **Add a machine** offers it. For a machine already in
+   the inventory whose SSH server refuses the key (a new laptop, or a
+   reinstalled machine), its card says *SSH key not accepted*, with an
+   **Install my SSH key** button. The button opens a terminal that asks for
+   the account's password, through the jump host if the route has one. Orca
+   reconnects to the machine when the terminal closes.
 2. **Python 3.9 or newer** as `python3`. Ubuntu has it. On macOS,
    `/usr/bin/python3` comes with the Command Line Tools (installed with
    Homebrew, or `xcode-select --install`).

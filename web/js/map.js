@@ -309,9 +309,12 @@ function MachineBox({ box, height, entry, reference, isSelected,
                 html`<span><${Icon} name=${PORT_ICONS[port.label]}
                     size=${12} /><span class="mono">${
                     port.addresses[0].split('/')[0]}</span></span>`)}
-                ${!isOnline && !addressed.length && html`<span class="faint">
-                    ${connection.error ? 'unreachable' : 'not connected'}
-                    </span>`}
+                ${!isOnline && !addressed.length && (connection.key_rejected
+                    ? html`<span class="map-key-rejected"
+                        title="Select it to install this laptop's SSH key">
+                        SSH key not accepted</span>`
+                    : html`<span class="faint">${connection.error
+                        ? 'unreachable' : 'not connected'}</span>`)}
                 ${box.hidden > 0 && html`<span class="faint">${`+${box.hidden}
                     inactive port${box.hidden > 1 ? 's' : ''}`}</span>`}</div>
             <div class="map-box-foot">

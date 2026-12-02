@@ -704,7 +704,27 @@ function OfflineNotice({ machineId, connection, now }) {
                 <span class="retry">retrying in ${retryIn}s</span>`}
         </div>
         ${connection.unknown_host_key && html`<${HostKeyPanel}
-            machineId=${machineId} route=${connection.unknown_host_key} />`}`;
+            machineId=${machineId} route=${connection.unknown_host_key} />`}
+        ${connection.key_rejected && html`<${KeyRejectedPanel}
+            machineId=${machineId} rejected=${connection.key_rejected} />`}`;
+}
+
+// The machine answers but its SSH server refuses this laptop's key (a new
+// account, or a reinstalled machine): install the key from a terminal here,
+// which asks for the account's password; the machine reconnects when the
+// terminal closes.
+function KeyRejectedPanel({ machineId, rejected }) {
+    return html`
+        <div class="host-key">
+            <div><b>SSH key not accepted</b> by
+                <span class="mono">${' ' + rejected.target}</span>
+                <span class="faint"> (${rejected.route})</span>. Install this
+                laptop's key once: a terminal opens and asks for the
+                account's password.</div>
+            <button class="button" onClick=${() => openTerminal('local',
+                'install-key', { for_machine: machineId })}>
+                Install my SSH key</button>
+        </div>`;
 }
 
 // --- Setup checklist ---------------------------------------------------------

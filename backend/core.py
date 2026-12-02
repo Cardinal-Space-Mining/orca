@@ -402,6 +402,15 @@ class Orca:
         elif kind == 'restart':
             params['argv'] = await self.restarter.terminalArgv(machine_id)
             title = 'Restart · %s' % link.machine.label
+        elif kind == 'install-key' and (options or {}).get('for_machine'):
+            # A known machine whose SSH server refused this laptop's key
+            keyed = self.link(str(options['for_machine']))
+            route = keyed.key_rejected_route
+            if route is None:
+                raise PlanError('%s has no route waiting for an SSH key'
+                                % keyed.machine.label)
+            params['argv'] = self.discovery.keyCommandFor(route)
+            title = 'Install SSH key · %s' % keyed.machine.label
         elif kind == 'install-key':
             target = (options or {}).get('target') or {}
             params['argv'] = self.discovery.keyCommand(target)
@@ -415,6 +424,8 @@ class Orca:
         link.terminals.add(opened['terminal_id'])
         if kind in ('setup', 'share-install'):
             link.setup_terminals.add(opened['terminal_id'])
+        if kind == 'install-key' and (options or {}).get('for_machine'):
+            link.key_terminals[opened['terminal_id']] = keyed.machine.id
         return {'machine_id': machine_id, 'terminal_id':
                 opened['terminal_id'], 'title': title, 'kind': kind}
 

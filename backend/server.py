@@ -35,7 +35,8 @@ Small HTTP server for Orca's web interface (standard library only).
     POST /api/machines/<id>/vm/<action>     start, stop, restart, kill, commit,
                                             backup, restore (a run)
     POST /api/machines/<id>/terminals       {"kind": "shell"|"serial"|
-                                            "share-install"|"install-key"|
+                                            "share-install"|"install-key"
+                                            + {"target"} or {"for_machine"}|
                                             "setup" + {"check"}}
     POST /api/machines/<id>/sharing/up      {"downstream", "upstream",
                                             "subnet", "dns", "lease"}

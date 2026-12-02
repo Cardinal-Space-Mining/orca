@@ -110,6 +110,23 @@ POWER_INTERVAL_MS = 2000
 LOW_POWER_CACHE_S = 30.0
 # While a power permission is missing, look for its sudo rule this often
 POWER_PERMISSION_RECHECK_S = 30.0
+# SMC keys (macOS). PSTR: the whole system's power draw in watts, what the
+# Stats app shows as total power. CPU core temperature sensors per chip, as
+# Stats reads them (the M4 list checked on the robot mac); an unknown chip
+# uses every key of these lists it has.
+SMC_SYSTEM_POWER_KEY = 'PSTR'
+SMC_CPU_TEMPERATURE_KEYS = {
+    'M1': ('Tp09', 'Tp0T', 'Tp01', 'Tp05', 'Tp0D', 'Tp0H', 'Tp0L', 'Tp0P',
+           'Tp0X', 'Tp0b'),
+    'M2': ('Tp1h', 'Tp1t', 'Tp1p', 'Tp1l', 'Tp01', 'Tp05', 'Tp09', 'Tp0D',
+           'Tp0X', 'Tp0b', 'Tp0f', 'Tp0j'),
+    'M3': ('Te05', 'Te0L', 'Te0P', 'Te0S', 'Tf04', 'Tf09', 'Tf0A', 'Tf0B',
+           'Tf0D', 'Tf0E', 'Tf44', 'Tf49', 'Tf4A', 'Tf4B', 'Tf4D', 'Tf4E'),
+    'M4': ('Te05', 'Te0S', 'Te09', 'Te0H', 'Tp01', 'Tp05', 'Tp09', 'Tp0D',
+           'Tp0V', 'Tp0Y', 'Tp0b', 'Tp0e'),
+}
+# Readings outside this range are a sensor that isn't there (or broken)
+SMC_TEMPERATURE_RANGE_C = (5.0, 130.0)
 RAPL_ENERGY = '/sys/class/powercap/intel-rapl:0/energy_uj'
 # Native macOS workspaces: ROS from a pixi environment at the workspace root,
 # set up from the manifest versioned in the workspace's repo.
@@ -298,10 +315,12 @@ def uptimeSeconds():
     return float(uptime.split()[0]) if uptime else None
 
 
-def temperatureCelsius():
-    '''Hottest thermal zone on Linux. macOS needs root for sensors.'''
+def temperatureCelsius(smc=None):
+    '''The hottest CPU core on a mac (SMC sensors), the hottest thermal zone
+    on Linux.'''
     if IS_MACOS:
-        return None
+        readings = smc.cpuTemperatures() if smc else []
+        return max(readings) if readings else None
     readings = []
     for path in glob.glob('/sys/class/thermal/thermal_zone*/temp'):
         text = readText(path)
@@ -319,14 +338,157 @@ def lowPowerMode():
     return match.group(1) == '1' if match else None
 
 
-class PowerSampler:
-    '''Package power in watts, sampled in the background.
+class SmcKeyData(ctypes.Structure):
+    '''The SMC's SMCKeyData_t: key, version (6 bytes), power limits (16
+    bytes), key info (padded to 12), result / status / command, data32, 32
+    data bytes: 80 in all.'''
+    _fields_ = [
+        ('key', ctypes.c_uint32), ('version', ctypes.c_uint8 * 6),
+        ('limits', ctypes.c_uint32 * 4), ('size', ctypes.c_uint32),
+        ('type', ctypes.c_uint32), ('attributes', ctypes.c_uint8),
+        ('padding', ctypes.c_uint8 * 3),
+        ('result', ctypes.c_uint8), ('status', ctypes.c_uint8),
+        ('command', ctypes.c_uint8), ('data32', ctypes.c_uint32),
+        ('bytes', ctypes.c_uint8 * 32)]
 
-    macOS: a long-running `sudo -n powermetrics` (allowed by a sudoers rule
-    from the setup checklist; without it there is no reading). It reports
-    CPU + GPU + Neural Engine power of the whole chip, not per process, and
-    nothing for memory, storage or the power supply. Linux: the RAPL package
-    energy counter, if this user can read it (root-only on most kernels).'''
+
+class AppleSmc:
+    '''Read-only access to the Apple SMC (the System Management Controller)
+    through IOKit, as monitoring apps such as Stats do: no root needed. Gives
+    the whole system's power draw and the CPU's temperature sensors, which
+    powermetrics (root, chip power only) doesn't.'''
+
+    READ_BYTES, READ_KEY_INFO = 5, 9
+    KERNEL_INDEX_SMC = 2
+
+    def __init__(self):
+        import ctypes.util
+        self.ctypes = ctypes
+        iokit = ctypes.cdll.LoadLibrary(ctypes.util.find_library('IOKit'))
+        libc = ctypes.cdll.LoadLibrary(ctypes.util.find_library('c'))
+        iokit.IOServiceMatching.restype = ctypes.c_void_p
+        iokit.IOServiceMatching.argtypes = [ctypes.c_char_p]
+        iokit.IOServiceGetMatchingService.restype = ctypes.c_uint32
+        iokit.IOServiceGetMatchingService.argtypes = [ctypes.c_uint32,
+                                                      ctypes.c_void_p]
+        iokit.IOServiceOpen.argtypes = [
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32)]
+        iokit.IOConnectCallStructMethod.argtypes = [
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+        libc.mach_task_self.restype = ctypes.c_uint32
+        self.iokit = iokit
+
+        if ctypes.sizeof(SmcKeyData) != 80:
+            raise OSError('unexpected SMC structure size')
+        self.KeyData = SmcKeyData
+        service = iokit.IOServiceGetMatchingService(
+            0, iokit.IOServiceMatching(b'AppleSMC'))
+        if not service:
+            raise OSError('no AppleSMC service')
+        self.connection = ctypes.c_uint32()
+        if iokit.IOServiceOpen(service, libc.mach_task_self(), 0,
+                               ctypes.byref(self.connection)) != 0:
+            raise OSError('cannot open the SMC')
+        self.key_info = {}  # key -> (size, type) or None if missing
+
+    def call(self, data):
+        out = self.KeyData()
+        size = self.ctypes.c_size_t(self.ctypes.sizeof(out))
+        result = self.iokit.IOConnectCallStructMethod(
+            self.connection.value, self.KERNEL_INDEX_SMC,
+            self.ctypes.byref(data), self.ctypes.sizeof(data),
+            self.ctypes.byref(out), self.ctypes.byref(size))
+        return out if result == 0 and out.result == 0 else None
+
+    def readFloat(self, key):
+        '''A float ("flt ") key's value, or None if this Mac lacks it.'''
+        code = struct.unpack('>I', key.encode())[0]
+        if key not in self.key_info:
+            info = self.call(self.KeyData(key=code,
+                                          command=self.READ_KEY_INFO))
+            self.key_info[key] = (info.size, info.type) if info else None
+        info = self.key_info[key]
+        if info is None or info != (4, struct.unpack('>I', b'flt ')[0]):
+            return None
+        out = self.call(self.KeyData(key=code, size=4, type=info[1],
+                                     command=self.READ_BYTES))
+        if out is None:
+            return None
+        return struct.unpack('<f', bytes(out.bytes[:4]))[0]
+
+
+def appleChipFamily():
+    '''"M1" ... "M4" from the CPU's name ("Apple M4 Pro"), or None.'''
+    brand = runCommand(['sysctl', '-n', 'machdep.cpu.brand_string']) or ''
+    match = re.match(r'Apple (M\d+)', brand.strip())
+    return match.group(1) if match else None
+
+
+class SmcSensors:
+    '''The whole system's power and the hottest CPU core, from the SMC
+    (macOS, no root). Each reading is None when this Mac lacks it.'''
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.smc = None
+        self.temperature_keys = ()
+        try:
+            self.smc = AppleSmc()
+        except (OSError, AttributeError, TypeError):
+            return
+        family = appleChipFamily()
+        keys = SMC_CPU_TEMPERATURE_KEYS.get(family)
+        if keys is None:
+            keys = tuple(sorted({key for chip_keys
+                                 in SMC_CPU_TEMPERATURE_KEYS.values()
+                                 for key in chip_keys}))
+        self.temperature_keys = keys
+
+    def read(self, key):
+        try:
+            return self.smc.readFloat(key)
+        except (OSError, struct.error, ValueError):
+            return None
+
+    def systemWatts(self):
+        if self.smc is None:
+            return None
+        with self.lock:
+            watts = self.read(SMC_SYSTEM_POWER_KEY)
+        return watts if watts is not None and 0.0 <= watts < 1000.0 \
+            else None
+
+    def cpuTemperatures(self):
+        '''Readings of the CPU core sensors, in degrees Celsius.'''
+        if self.smc is None:
+            return []
+        low, high = SMC_TEMPERATURE_RANGE_C
+        with self.lock:
+            readings = [self.read(key) for key in self.temperature_keys]
+        return [value for value in readings
+                if value is not None and low < value < high]
+
+
+smc_sensors_instance = []  # the agent's one SmcSensors, made on first use
+
+
+def smcSensors():
+    '''The shared SmcSensors (one SMC connection per agent).'''
+    if not smc_sensors_instance:
+        smc_sensors_instance.append(SmcSensors())
+    return smc_sensors_instance[0]
+
+
+class PowerSampler:
+    '''Power in watts.
+
+    macOS: the whole system's draw from the SMC (no root), as the Stats app
+    shows it. Without that key, a long-running `sudo -n powermetrics`
+    (allowed by a sudoers rule from the setup checklist), which reports the
+    chip only (CPU + GPU + Neural Engine). Linux: the RAPL package energy
+    counter, if this user can read it (root-only on most kernels).'''
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -338,6 +500,9 @@ class PowerSampler:
         self.can_set_low_power_mode = False
         self.is_reading = False  # the powermetrics thread is running
         self.permissions_checked_s = None
+        self.smc = smcSensors() if IS_MACOS else None
+        self.has_system_power = bool(self.smc
+                                     and self.smc.systemWatts() is not None)
 
     def start(self):
         '''Check the sudo rules this needs, and start reading powermetrics
@@ -348,12 +513,14 @@ class PowerSampler:
         now = time.time()
         if self.permissions_checked_s is not None and (
                 now - self.permissions_checked_s < POWER_PERMISSION_RECHECK_S
-                or (self.can_set_low_power_mode and self.is_reading)):
+                or (self.can_set_low_power_mode
+                    and (self.is_reading or self.has_system_power))):
             return
         self.permissions_checked_s = now
         self.can_set_low_power_mode = all(
             sudoAllows(argv) for argv in LOW_POWER_COMMANDS.values())
-        if not self.is_reading and os.path.exists(POWERMETRICS) \
+        if not self.is_reading and not self.has_system_power \
+                and os.path.exists(POWERMETRICS) \
                 and sudoAllows([POWERMETRICS]):
             self.is_reading = True
             threading.Thread(target=self.readPowermetrics,
@@ -399,6 +566,10 @@ class PowerSampler:
             if watts is not None:
                 with self.lock:
                     self.watts, self.source = watts, 'rapl'
+        elif self.has_system_power:
+            watts = self.smc.systemWatts()
+            with self.lock:
+                self.watts, self.source = watts, 'smc'
         with self.lock:
             if self.watts is None and self.low_power_mode is None:
                 return None
@@ -711,7 +882,7 @@ class StatsSampler:
             'memory_used_bytes': memoryUsedBytes(),
             'memory_total_bytes': memoryTotalBytes(),
             'uptime_s': uptimeSeconds(),
-            'temperature_c': temperatureCelsius(),
+            'temperature_c': temperatureCelsius(self.power.smc),
             'power': self.power.sample(),
             'interfaces': self.interfaces(),
             'default_route': defaultRoute(),
@@ -1213,15 +1384,20 @@ def setupChecks(options):
                   options['workspace'],
                   'is not built' if exists else 'does not exist'))
     if IS_MACOS and os.path.exists(POWERMETRICS):
-        allowed = sudoAllows([POWERMETRICS]) and all(
+        has_system_power = smcSensors().systemWatts() is not None
+        allowed = (has_system_power or sudoAllows([POWERMETRICS])) and all(
             sudoAllows(argv) for argv in LOW_POWER_COMMANDS.values())
+        reading = ('The card shows the whole system\'s power draw (SMC)'
+                   if has_system_power else
+                   'The card shows the chip\'s power draw (powermetrics)')
         check('power-sudo', 'Power readings and low power mode',
               'ok' if allowed else 'optional',
-              'The card shows the chip\'s power draw (powermetrics) and '
-              'switches low power mode (pmset).' if allowed else
-              'powermetrics and pmset need sudo: allow them without a '
-              'password to see the power draw and switch low power mode '
-              'from the card.')
+              reading + ' and switches low power mode (pmset).' if allowed
+              else ('pmset needs sudo' if has_system_power
+                    else 'powermetrics and pmset need sudo')
+              + ': allow it without a password to switch low power mode '
+              'from the card' + ('.' if has_system_power
+                                 else ' and see the power draw.'))
     return checks
 
 

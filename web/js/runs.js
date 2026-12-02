@@ -4,6 +4,7 @@ import { useState } from 'preact/hooks';
 import { html, formatDuration, formatAgo, getJson, postJson }
     from './common.js';
 import { Console } from './console.js';
+import { Temperature } from './machines.js';
 import { launchAgain } from './launch.js';
 import { outputStore } from './state.js';
 
@@ -216,6 +217,8 @@ function RunUsage({ usage, machines }) {
                         summary.cpu_percent_mean.toFixed(0)}%</b>`}
                     ${summary.power_w_mean != null && html` · power <b>${
                         summary.power_w_mean.toFixed(1)} W</b>`}
+                    ${summary.temperature_max_c != null && html` · peak <${
+                        Temperature} celsius=${summary.temperature_max_c} />`}
                     ${summary.low_power_mode === true
                         && html` · low power mode`}</span>`)}
         </div>`;

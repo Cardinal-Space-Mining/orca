@@ -438,9 +438,10 @@ def newRunId() -> str:
 
 
 class MachineUsage:
-    '''Running means of a machine's CPU and power during a launch. Power is
-    whatever the agent can read: the whole chip on a mac (powermetrics), the
-    CPU package on Linux (RAPL), nothing on most VMs.'''
+    '''Running means of a machine's CPU and power during a launch, and its
+    peak CPU temperature. Power is whatever the agent can read: the whole
+    system on a mac (SMC; the chip with powermetrics), the CPU package on
+    Linux (RAPL), nothing on most VMs.'''
 
     def __init__(self):
         self.num_samples = 0
@@ -449,6 +450,7 @@ class MachineUsage:
         self.watts_sum = 0.0
         self.num_watts = 0
         self.low_power_modes = set()
+        self.temperature_max_c = None
 
     def add(self, stats: dict):
         self.num_samples += 1
@@ -461,6 +463,11 @@ class MachineUsage:
             self.num_watts += 1
         if power.get('low_power_mode') is not None:
             self.low_power_modes.add(bool(power['low_power_mode']))
+        temperature = stats.get('temperature_c')
+        if temperature is not None and (self.temperature_max_c is None
+                                        or temperature
+                                        > self.temperature_max_c):
+            self.temperature_max_c = temperature
 
     def summary(self) -> dict:
         return {
@@ -472,6 +479,8 @@ class MachineUsage:
             # True / False, or None if unknown or it changed during the run
             'low_power_mode': (next(iter(self.low_power_modes))
                                if len(self.low_power_modes) == 1 else None),
+            # The hottest CPU reading during the run
+            'temperature_max_c': self.temperature_max_c,
         }
 
 

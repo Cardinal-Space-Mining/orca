@@ -5,6 +5,7 @@ import importlib.util
 import os
 import tempfile
 import types
+from ctypes import sizeof as agent_sizeof
 import unittest
 
 from backend.deploy import Deployer
@@ -132,3 +133,51 @@ class UsageTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TemperatureAndSmcTest(unittest.TestCase):
+
+    def test_run_keeps_the_peak_temperature(self):
+        usage = MachineUsage()
+        for celsius in (48.0, 71.5, None, 60.0):
+            usage.add({'cpu_percent': 5.0, 'temperature_c': celsius})
+        self.assertEqual(usage.summary()['temperature_max_c'], 71.5)
+        self.assertIsNone(MachineUsage().summary()['temperature_max_c'])
+
+    def sensors(self, agent, values, keys):
+        '''An SmcSensors over a fake SMC with these key values.'''
+        sensors = agent.SmcSensors.__new__(agent.SmcSensors)
+        sensors.lock = agent.threading.Lock()
+        sensors.smc = types.SimpleNamespace(readFloat=values.get)
+        sensors.temperature_keys = keys
+        return sensors
+
+    def test_smc_readings(self):
+        # Values read on the robot mac (M4), plus a missing key and a
+        # sensor reporting nonsense
+        agent = loadAgent()
+        values = {'PSTR': 2.23, 'Te05': 46.6, 'Tp01': 48.8, 'Tp0e': 48.4,
+                  'Tp0b': -127.0}
+        sensors = self.sensors(agent, values,
+                               agent.SMC_CPU_TEMPERATURE_KEYS['M4'])
+        self.assertAlmostEqual(sensors.systemWatts(), 2.23)
+        self.assertEqual(sorted(sensors.cpuTemperatures()),
+                         [46.6, 48.4, 48.8])
+        agent.IS_MACOS = True
+        self.assertAlmostEqual(agent.temperatureCelsius(sensors), 48.8)
+
+    def test_without_an_smc_there_are_no_readings(self):
+        agent = loadAgent()
+        sensors = self.sensors(agent, {}, ())
+        sensors.smc = None
+        self.assertIsNone(sensors.systemWatts())
+        self.assertEqual(sensors.cpuTemperatures(), [])
+
+    def test_smc_structure_matches_the_c_layout(self):
+        # SMCKeyData_t: result at 40, command (data8) at 42, data32 at 44,
+        # bytes at 48, 80 bytes in all. Built without opening the SMC.
+        layout = loadAgent().SmcKeyData
+        self.assertEqual(agent_sizeof(layout), 80)
+        self.assertEqual((layout.result.offset, layout.command.offset,
+                          layout.data32.offset, layout.bytes.offset),
+                         (40, 42, 44, 48))

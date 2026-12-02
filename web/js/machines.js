@@ -133,14 +133,16 @@ function Meters({ stats, info, machineId }) {
             <${Meter} label="CPU" percent=${stats.cpu_percent}
                 value=${stats.cpu_percent == null ? '–'
                     : `${stats.cpu_percent.toFixed(0)}%`}
-                detail=${numCpus && `${numCpus} cores`} />
+                detail=${stats.temperature_c != null
+                    ? html`<${Temperature} celsius=${stats.temperature_c} />${
+                        numCpus ? ` · ${numCpus} cores` : ''}`
+                    : numCpus && `${numCpus} cores`} />
             <${Meter} label="Memory" percent=${memoryPercent}
                 value=${formatBytes(stats.memory_used_bytes)}
                 detail=${`of ${formatBytes(stats.memory_total_bytes)}`} />
             <${Meter} label="Load" value=${load == null ? '–' : load.toFixed(2)}
                 percent=${load != null && numCpus ? 100 * load / numCpus : null}
-                detail=${stats.temperature_c != null
-                    ? `${stats.temperature_c.toFixed(0)}°C` : '1 min avg'} />
+                detail="1 min avg" />
             ${stats.power ? html`<${Meter} label="Power"
                     value=${stats.power.watts == null ? '–'
                         : `${stats.power.watts.toFixed(
@@ -156,16 +158,31 @@ function Meters({ stats, info, machineId }) {
         </div>`;
 }
 
-/* The power reading is the whole chip (CPU + GPU + Neural Engine) on a mac,
- * the CPU package on Linux; low power mode slows everything ~1.7x. */
+/* The power reading is the whole system on a mac with SMC power (or the
+ * chip: CPU + GPU + Neural Engine, from powermetrics), the CPU package on
+ * Linux; low power mode slows everything ~1.7x. */
 function powerDetail(power) {
     const parts = [];
     if (power.low_power_mode === true) parts.push('low power');
     if (power.watts == null && power.low_power_mode != null)
         parts.push('no reading');
     else if (power.source === 'rapl') parts.push('CPU package');
+    else if (power.source === 'smc') parts.push('whole system');
     else if (power.source === 'powermetrics') parts.push('whole chip');
     return parts.join(' · ');
+}
+
+/* CPU temperature: the hottest core on a mac (SMC), the hottest thermal zone
+ * on Linux. Apple silicon throttles around 105°C; a mac without airflow (the
+ * robot's, fan taped over) should stay well below. */
+export const TEMPERATURE_WARN_C = 85;
+export const TEMPERATURE_BAD_C = 95;
+
+export function Temperature({ celsius }) {
+    const level = celsius >= TEMPERATURE_BAD_C ? 'temperature-bad'
+        : celsius >= TEMPERATURE_WARN_C ? 'temperature-warn' : '';
+    return html`<span class=${level} title="Hottest CPU sensor">${
+        `${celsius.toFixed(0)}°C`}</span>`;
 }
 
 /* macOS low power mode: about half the power, ~1.7x slower processing. */

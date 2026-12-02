@@ -11,7 +11,7 @@ import {
 } from './common.js';
 import { startAddMachine } from './addmachine.js';
 import {
-    MachineCard, RestartStatus, csmVmProblems, machinesWithRuns,
+    MachineCard, RestartStatus, Temperature, csmVmProblems, machinesWithRuns,
 } from './machines.js';
 import { BudgetPanel, Sparkline, ToolsPanel, formatKbps } from './network.js';
 import { HelperNotice, isReady } from './sharing.js';
@@ -321,7 +321,9 @@ function MachineBox({ box, height, entry, reference, isSelected,
                 ${stats && html`<span class="faint" title=${stats
                     .memory_total_bytes ? `memory ${Math.round(100
                     * stats.memory_used_bytes / stats.memory_total_bytes)}%`
-                    : ''}>${`CPU ${Math.round(stats.cpu_percent || 0)}%`}
+                    : ''}>${`CPU ${Math.round(stats.cpu_percent || 0)}%`}${
+                    stats.temperature_c != null && html`${' · '}<${Temperature}
+                        celsius=${stats.temperature_c} />`}
                     </span>`}
                 <span class="spacer"></span>
                 ${entry && html`<${RestartStatus} restart=${entry.restart}

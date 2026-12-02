@@ -129,11 +129,16 @@ environment at the workspace root. Give the mac a `workspace` in
 - **rsync (Homebrew):** `brew install rsync`. macOS's own rsync is openrsync,
   which can't show a push's progress; Orca uses Homebrew's GNU rsync on a
   mac when it's installed.
-- **Power readings and low power mode** (optional): a sudoers rule for
-  `/usr/bin/powermetrics` and `pmset -a lowpowermode 0|1` only. The card
-  then shows the chip's power draw (CPU + GPU + Neural Engine; not memory,
-  storage or the power supply) and switches low power mode (the power
-  meter's "low power: on/off"), and launches record the mean per machine.
+- **Power and temperature** need no setup on Apple silicon: the agent reads
+  the SMC (System Management Controller), as the Stats app does. The card
+  shows the whole system's power draw, and the hottest CPU core's
+  temperature under the CPU meter, yellow from 85°C and red from 95°C (the
+  map shows it too). Launches record each machine's mean power and peak
+  temperature.
+- **Low power mode** (optional): a sudoers rule for `pmset -a lowpowermode
+  0|1` (and `/usr/bin/powermetrics`, which gives the chip's power on a Mac
+  whose SMC has no system power reading). The card then switches low power
+  mode (the power meter's "low power on/off").
 
 ## macOS VM hosts (robot mac)
 

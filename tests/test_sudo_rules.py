@@ -29,7 +29,7 @@ User lance may run the following commands on lance-mac-mini:
 # Every rule Orca's setup checklist installs, after Ubuntu's admin rule.
 EVERY_FIX = '''User lance may run the following commands on robot-vm:
     (ALL : ALL) ALL
-    (root) NOPASSWD: /usr/bin/slcand, /usr/bin/ip link *, /usr/sbin/ip link *, /usr/bin/pkill slcand, /usr/bin/pkill -f slcand*
+    (root) NOPASSWD: /usr/bin/slcand, /usr/bin/ip link *, /usr/sbin/ip link *, /usr/bin/pkill slcand
     (root) NOPASSWD: /usr/bin/systemctl reboot
     (root) NOPASSWD: /opt/homebrew/bin/qemu-system-aarch64, /opt/homebrew/bin/socat, /bin/kill, /opt/homebrew/bin/qemu-img
     (root) NOPASSWD: /usr/libexec/ApplicationFirewall/socketfilterfw --add /Users/lance/code/lance-ws/*, /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /Users/lance/code/lance-ws/*
@@ -64,6 +64,7 @@ class SudoRulesTest(unittest.TestCase):
         allowed = [
             ['/usr/bin/slcand'],
             ['/usr/bin/ip', 'link', 'set', 'can0', 'up'],
+            ['/usr/bin/pkill', 'slcand'],
             ['/usr/bin/systemctl', 'reboot'],
             ['/opt/homebrew/bin/qemu-system-aarch64'],
             ['/bin/kill'],
@@ -72,6 +73,7 @@ class SudoRulesTest(unittest.TestCase):
         ]
         refused = [
             ['/usr/bin/systemctl', 'poweroff'],
+            ['/usr/bin/pkill', 'sshd'],
             ['/usr/libexec/ApplicationFirewall/socketfilterfw', '--add',
              '/usr/bin/python3'],
             ['/usr/libexec/ApplicationFirewall/socketfilterfw',
@@ -81,6 +83,15 @@ class SudoRulesTest(unittest.TestCase):
             self.assertTrue(self.allows(EVERY_FIX, argv), argv)
         for argv in refused:
             self.assertFalse(self.allows(EVERY_FIX, argv), argv)
+
+    def test_sudo_rs_skips_the_old_can_line(self):
+        # Ubuntu 26.04's sudo-rs drops a line with a wildcard inside an
+        # argument (the error goes to stderr) and lists the rest as sudo does
+        listing = ('User lance may run the following commands on lance-vm:\n'
+                   '    (ALL : ALL) ALL\n'
+                   '    (root) NOPASSWD: /usr/bin/systemctl reboot\n')
+        self.assertTrue(self.allows(listing, ['/usr/bin/systemctl', 'reboot']))
+        self.assertFalse(self.allows(listing, ['/usr/bin/slcand']))
 
     def test_blanket_nopasswd_allows_everything(self):
         listing = ('User samri may run the following commands on m2:\n'

@@ -84,8 +84,13 @@ sudo visudo -f /etc/sudoers.d/csm-can
 ```
 ```
 # CAN bringup/shutdown for run.sh --canbus (phoenix-driver/scripts)
-lance ALL=(root) NOPASSWD: /usr/bin/slcand, /usr/bin/ip link *, /usr/sbin/ip link *, /usr/bin/pkill slcand, /usr/bin/pkill -f slcand*
+lance ALL=(root) NOPASSWD: /usr/bin/slcand, /usr/bin/ip link *, /usr/sbin/ip link *, /usr/bin/pkill slcand
 ```
+
+Ubuntu 25.10 and newer use sudo-rs, which accepts `*` only as a whole last
+argument (`ip link *`), not inside one (`slcand*`): it skips a line with
+such a wildcard and prints *wildcards are not allowed in command
+arguments* on every sudo. The rule above works with both sudos.
 
 Check with `sudo -n ip link show` (no password prompt) on the robot computer.
 

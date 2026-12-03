@@ -1103,7 +1103,8 @@ EEE_DRIVERS = ('r8152',)  # Realtek RTL8153/8156 USB Ethernet
 EEE_UDEV_RULE = '/etc/udev/rules.d/70-orca-eee.rules'
 # Installed before the rename to Orca; does the same.
 OLD_EEE_UDEV_RULE = '/etc/udev/rules.d/70-orchestrator-eee.rules'
-CAN_COMMANDS = ('/usr/bin/slcand', 'link set can0 up')
+# What phoenix-driver's can_bringup.sh / can_shutdown.sh run as root
+CAN_COMMANDS = ('/usr/bin/slcand', 'link set can0 up', '/usr/bin/pkill slcand')
 VM_COMMANDS = ('/opt/homebrew/bin/qemu-system-aarch64',
                '/opt/homebrew/bin/socat')
 # What run-vm.sh runs as root: QEMU, its monitor (socat), force stop (kill)
@@ -1305,11 +1306,12 @@ def setupChecks(options):
         if 'can' in tags:
             ip = shutil.which('ip') or '/usr/sbin/ip'
             allowed = sudoAllows([CAN_COMMANDS[0]]) and sudoAllows(
-                [ip] + CAN_COMMANDS[1].split())
+                [ip] + CAN_COMMANDS[1].split()) and sudoAllows(
+                CAN_COMMANDS[2].split())
             check('can-sudo', 'CAN without a password',
                   'ok' if allowed else 'todo',
                   'run.sh --canbus can bring up CAN.' if allowed else
-                  'sudo asks for a password for slcand / ip link, so '
+                  'sudo asks for a password for slcand / ip link / pkill, so '
                   'run.sh --canbus fails when started from Orca.')
         if 'sharing' in tags or options.get('is_local'):
             helper_hash = fileHash(SHARE_HELPER_PATH)

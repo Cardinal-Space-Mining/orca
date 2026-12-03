@@ -73,8 +73,8 @@ FIXES = {
         'Let run.sh --canbus bring up CAN without a password',
         'RULE="$(mktemp)"\n'
         'echo "$(id -un) ALL=(root) NOPASSWD: /usr/bin/slcand, '
-        '/usr/bin/ip link *, /usr/sbin/ip link *, /usr/bin/pkill slcand, '
-        '/usr/bin/pkill -f slcand*" > "$RULE"\n'
+        '/usr/bin/ip link *, /usr/sbin/ip link *, /usr/bin/pkill slcand" '
+        '> "$RULE"\n'
         'sudo visudo -cf "$RULE"\n'
         'sudo install -o root -g root -m 0440 "$RULE" '
         '/etc/sudoers.d/csm-can\n'

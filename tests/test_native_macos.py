@@ -3,11 +3,13 @@ view of such a workspace, and per-run CPU / power accounting.'''
 
 import importlib.util
 import os
+import subprocess
 import tempfile
 import types
 from ctypes import sizeof as agent_sizeof
 import unittest
 
+from backend.core import PHOENIX_CONTAINER_SCRIPT, localDdsCommand
 from backend.deploy import Deployer
 from backend.runs import MachineUsage, Run
 
@@ -41,6 +43,47 @@ class BuildCommandTest(unittest.TestCase):
         argv = deploy.buildArgv(self.link(
             {'ros_env': 'system', 'ros_distro': 'lyrical'}), {})
         self.assertIn('source /opt/ros/lyrical/setup.bash', argv[2])
+
+
+class MonitorDdsTest(unittest.TestCase):
+    '''The bandwidth monitor's --local DDS settings: on a mac while the
+    Phoenix container runs, the container link run.sh --canbus uses.'''
+
+    def uri(self, root, platform):
+        output = subprocess.run(
+            ['bash', '-c', localDdsCommand(root, platform)
+             + 'echo "$CYCLONEDDS_URI"'],
+            capture_output=True, text=True, check=True).stdout
+        return output.strip()
+
+    def workspace(self, container_running):
+        root = tempfile.mkdtemp()
+        script = os.path.join(root, PHOENIX_CONTAINER_SCRIPT)
+        os.makedirs(os.path.dirname(script))
+        with open(script, 'w') as file:
+            file.write('[ "$1" = dds-config ] || exit 2\n'
+                       + ('echo /tmp/link.xml\n' if container_running
+                          else 'exit 1\n'))
+        return root
+
+    def test_linux_uses_loopback(self):
+        root = self.workspace(container_running=True)
+        self.assertEqual(self.uri(root, 'linux'),
+                         'file://%s/src/project/cyclonedds.xml' % root)
+
+    def test_mac_without_the_container_uses_loopback(self):
+        root = self.workspace(container_running=False)
+        self.assertEqual(self.uri(root, 'macos'),
+                         'file://%s/src/project/cyclonedds.xml' % root)
+
+    def test_mac_with_the_container_uses_its_link(self):
+        root = self.workspace(container_running=True)
+        self.assertEqual(self.uri(root, 'macos'), 'file:///tmp/link.xml')
+
+    def test_mac_without_the_script_uses_loopback(self):
+        root = tempfile.mkdtemp()
+        self.assertEqual(self.uri(root, 'macos'),
+                         'file://%s/src/project/cyclonedds.xml' % root)
 
 
 class RemoteRsyncTest(unittest.TestCase):

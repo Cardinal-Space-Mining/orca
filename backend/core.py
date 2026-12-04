@@ -44,6 +44,26 @@ MONITOR_SOURCE_PATH = os.path.join(ORCA_ROOT, 'backend',
 SUBSCRIBER_QUEUE_SIZE = 5000
 NETWORK_PUBLISH_PERIOD_S = 2.0
 MAX_FINISHED_RUNS = 20
+# On a mac, `run.sh --canbus --local` runs the Phoenix driver in an Apple
+# container and gives the whole launch DDS on the container link instead of
+# loopback; this script prints that config's path while the container runs.
+PHOENIX_CONTAINER_SCRIPT = 'src/phoenix-driver/container/phoenix-container.sh'
+
+
+def localDdsCommand(root: str, platform: Optional[str]) -> str:
+    '''Shell commands selecting the DDS settings of `run.sh --local` on a
+    workspace at root: loopback, or on a mac while the Phoenix container runs,
+    the container link that run.sh --canbus then uses (a loopback-only
+    listener never discovers that launch).'''
+    loopback = shlex.quote('file://%s/src/project/cyclonedds.xml' % root)
+    command = 'export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ' \
+        'CYCLONEDDS_URI=%s && ' % loopback
+    if platform == 'macos':
+        script = shlex.quote('%s/%s' % (root, PHOENIX_CONTAINER_SCRIPT))
+        command += ('if [ -f %s ] && link_dds="$(bash %s dds-config 1 '
+                    '2>/dev/null)"; then export CYCLONEDDS_URI="file://'
+                    '$link_dds"; fi && ' % (script, script))
+    return command
 
 
 class Orca:
@@ -335,9 +355,7 @@ class Orca:
         command = '%s && source %s && ' % (
             ros_setup, shlex.quote(root + '/install/setup.bash'))
         if self.settings['budget']['monitor_local_dds']:
-            command += ('export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp '
-                        'CYCLONEDDS_URI=%s && ' % shlex.quote(
-                            'file://%s/src/project/cyclonedds.xml' % root))
+            command += localDdsCommand(root, info.get('platform'))
         command += 'exec python3 -u ' + shlex.quote(script['path'])
         await link.call('process.start', {
             'process_id': MONITOR_PROCESS_ID, 'label': 'Bandwidth monitor',

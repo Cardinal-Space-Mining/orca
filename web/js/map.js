@@ -11,7 +11,7 @@ import {
 } from './common.js';
 import { startAddMachine } from './addmachine.js';
 import {
-    MachineCard, RestartStatus, csmVmProblems, machinesWithRuns,
+    MachineCard, RestartStatus, Temperature, csmVmProblems, machinesWithRuns,
 } from './machines.js';
 import { BudgetPanel, Sparkline, ToolsPanel, formatKbps } from './network.js';
 import { HelperNotice, isReady } from './sharing.js';
@@ -309,16 +309,21 @@ function MachineBox({ box, height, entry, reference, isSelected,
                 html`<span><${Icon} name=${PORT_ICONS[port.label]}
                     size=${12} /><span class="mono">${
                     port.addresses[0].split('/')[0]}</span></span>`)}
-                ${!isOnline && !addressed.length && html`<span class="faint">
-                    ${connection.error ? 'unreachable' : 'not connected'}
-                    </span>`}
+                ${!isOnline && !addressed.length && (connection.key_rejected
+                    ? html`<span class="map-key-rejected"
+                        title="Select it to install this laptop's SSH key">
+                        SSH key not accepted</span>`
+                    : html`<span class="faint">${connection.error
+                        ? 'unreachable' : 'not connected'}</span>`)}
                 ${box.hidden > 0 && html`<span class="faint">${`+${box.hidden}
                     inactive port${box.hidden > 1 ? 's' : ''}`}</span>`}</div>
             <div class="map-box-foot">
                 ${stats && html`<span class="faint" title=${stats
                     .memory_total_bytes ? `memory ${Math.round(100
                     * stats.memory_used_bytes / stats.memory_total_bytes)}%`
-                    : ''}>${`CPU ${Math.round(stats.cpu_percent || 0)}%`}
+                    : ''}>${`CPU ${Math.round(stats.cpu_percent || 0)}%`}${
+                    stats.temperature_c != null && html`${' · '}<${Temperature}
+                        celsius=${stats.temperature_c} />`}
                     </span>`}
                 <span class="spacer"></span>
                 ${entry && html`<${RestartStatus} restart=${entry.restart}
@@ -735,6 +740,10 @@ function DevicePanel({ device, state, now, onSelect }) {
                 address: device.address, hostname: device.names[0],
                 mac: device.mac })}><${Icon} name="plus" size=${14} />
                 ${' '}Add as a machine</button>
+            <button class="button" onClick=${() => startAddMachine({
+                address: device.address, hostname: device.names[0],
+                mac: device.mac, mode: 'route' })}>Add as an address of a
+                machine</button>
         </div>`}`;
 }
 

@@ -214,7 +214,9 @@ class Discovery:
         '''Install this laptop's SSH key on the machine (ssh-copy-id asks for
         the account's password in a terminal), creating a key first if there
         is none.'''
-        route = self.route(request)
+        return self.keyCommandFor(self.route(request))
+
+    def keyCommandFor(self, route: Route) -> list:
         # ssh's options without "ssh -T", as option/value pairs, minus
         # BatchMode: ssh-copy-id has to ask for the password.
         arguments = sshBaseCommand(route, self.orca.jumpRouteFor)[2:]
@@ -345,4 +347,77 @@ class Discovery:
                         and not host_entry['vm'].get('guest'):
                     host_entry['vm']['guest'] = entry['id']
         return await self.orca.saveInventory(scope, entries)
+
+    # --- Another address of a known machine ---
+
+    def routeRequest(self, request: dict) -> tuple:
+        '''(machine, the new route as a request for route()): the address
+        is checked under the machine's own known_hosts name, so only the
+        machine itself passes.'''
+        machine_id = request.get('machine_id')
+        link = self.orca.links_by_id.get(machine_id)
+        if link is None or link.machine.is_local:
+            raise PlanError('no machine "%s" to add an address to'
+                            % machine_id)
+        machine = link.machine
+        identity = machine.identity()
+        user = machine.routes[0].user if machine.routes else None
+        return machine, dict(address=request.get('address'),
+                             port=request.get('port'), via=request.get('via'),
+                             user=user, host_key_alias=identity)
+
+    async def routeCheck(self, request: dict) -> dict:
+        '''Whether the device at an address is a known machine: its host
+        key compared with the one trusted for that machine. Status
+        "trusted" (it is), "different" (it isn't), or "unknown" (nothing
+        trusted for the machine yet: compare the fingerprints).'''
+        machine, route_request = self.routeRequest(request)
+        checked = await self.hostKey(route_request)
+        route = self.route(route_request)
+        exists = any(other.host == route.host and other.via == route.via
+                     for other in machine.routes)
+        return dict(checked, machine_id=machine.id, exists=exists)
+
+    async def addRoute(self, request: dict) -> dict:
+        '''Add the address as the machine's last route, in the inventory
+        file it comes from, once its host key proves it's the machine.'''
+        machine, route_request = self.routeRequest(request)
+        checked = await self.hostKey(route_request)
+        if checked['status'] == 'different':
+            raise PlanError(
+                'the device at %s is not %s: its host key differs from the '
+                'one trusted as %s' % (request.get('address'), machine.label,
+                                       checked['name']))
+        if checked['status'] == 'unknown':
+            if sorted(checked['fingerprints']) != sorted(
+                    request.get('fingerprints') or []):
+                raise PlanError('the host keys changed since they were shown')
+            trustHostKeys(checked['name'], checked['keys'])
+            self.orca.finder.forgetKnownHosts()
+        route = self.route(route_request)
+        entry = {'host': route.host}
+        if route.via:
+            entry['via'] = route.via
+        if route.port:
+            entry['port'] = route.port
+        if not machine.host_key_alias:
+            # Checked under the machine's first address: keep it so.
+            entry['host_key_alias'] = route.host_key_alias
+        scopes = inventoryScopes(self.orca.workspace_root)
+        for scope, path in scopes.items():
+            entries = readInventoryRaw(path)['machines']
+            raw = next((candidate for candidate in entries
+                        if candidate.get('id') == machine.id), None)
+            if raw is None:
+                continue
+            routes = raw.setdefault('routes', [])
+            if any(other.get('host') == route.host
+                   and other.get('via') == route.via for other in routes):
+                raise PlanError('%s is already a route of %s'
+                                % (route.host, machine.label))
+            routes.append(entry)
+            saved = await self.orca.saveInventory(scope, entries)
+            return dict(saved, scope=scope, route=entry)
+        raise PlanError('%s is not in an editable inventory file'
+                        % machine.label)
 

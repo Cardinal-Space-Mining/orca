@@ -35,13 +35,15 @@ Small HTTP server for Orca's web interface (standard library only).
     POST /api/machines/<id>/vm/<action>     start, stop, restart, kill, commit,
                                             backup, restore (a run)
     POST /api/machines/<id>/terminals       {"kind": "shell"|"serial"|
-                                            "share-install"|"install-key"|
+                                            "share-install"|"install-key"
+                                            + {"target"} or {"for_machine"}|
                                             "setup" + {"check"}}
     POST /api/machines/<id>/sharing/up      {"downstream", "upstream",
                                             "subnet", "dns", "lease"}
     POST /api/machines/<id>/sharing/down    {"name"}
     POST /api/machines/<id>/sharing/refresh
     POST /api/machines/<id>/setup/refresh   re-run its setup checklist
+    POST /api/machines/<id>/power/low-power {"enabled"}: macOS low power mode
     GET  /api/discovery/networks?machine_id= networks worth scanning from it
     POST /api/discovery/scan                {"machine_id", "cidr"}: hosts,
                                             with known machines marked
@@ -51,6 +53,10 @@ Small HTTP server for Orca's web interface (standard library only).
     POST /api/discovery/probe               the same + {"id", "label"}:
                                             connect once, suggest an entry
     POST /api/discovery/add                 {"scope", "entry"}
+    POST /api/discovery/route-check         {"machine_id", "address", "port",
+                                            "via"}: is it that machine?
+    POST /api/discovery/add-route           the same + {"fingerprints"} when
+                                            its key is unknown: add the route
     POST /api/machines/<id>/terminals/<t>/input|resize|close
     GET  /api/settings, POST /api/settings  Orca settings (competition
                                             mode, budget, startup)
@@ -382,6 +388,10 @@ class HttpServer:
                 link = orca.link(machine_id)
                 await orca.sharing.refresh(link)
                 return link.state['sharing'] or {}
+        if method == 'POST' and parts == ['power', 'low-power']:
+            link = orca.link(machine_id)
+            return await link.call('power.set_low_power_mode', {
+                'enabled': bool(request.json().get('enabled'))})
         if method == 'POST' and parts == ['setup', 'refresh']:
             link = orca.link(machine_id)
             await orca.setup.refresh(link)
@@ -489,6 +499,10 @@ class HttpServer:
             return await discovery.probe(body)
         if action == 'add':
             return await discovery.add(body.get('scope'), body['entry'])
+        if action == 'route-check':
+            return await discovery.routeCheck(body)
+        if action == 'add-route':
+            return await discovery.addRoute(body)
         return None
 
     async def answerTerminal(self, request: Request, machine_id: str,

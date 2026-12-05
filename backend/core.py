@@ -44,6 +44,26 @@ MONITOR_SOURCE_PATH = os.path.join(ORCA_ROOT, 'backend',
 SUBSCRIBER_QUEUE_SIZE = 5000
 NETWORK_PUBLISH_PERIOD_S = 2.0
 MAX_FINISHED_RUNS = 20
+# On a mac, `run.sh --canbus --local` runs the Phoenix driver in an Apple
+# container and gives the whole launch DDS on the container link instead of
+# loopback; this script prints that config's path while the container runs.
+PHOENIX_CONTAINER_SCRIPT = 'src/phoenix-driver/container/phoenix-container.sh'
+
+
+def localDdsCommand(root: str, platform: Optional[str]) -> str:
+    '''Shell commands selecting the DDS settings of `run.sh --local` on a
+    workspace at root: loopback, or on a mac while the Phoenix container runs,
+    the container link that run.sh --canbus then uses (a loopback-only
+    listener never discovers that launch).'''
+    loopback = shlex.quote('file://%s/src/project/cyclonedds.xml' % root)
+    command = 'export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ' \
+        'CYCLONEDDS_URI=%s && ' % loopback
+    if platform == 'macos':
+        script = shlex.quote('%s/%s' % (root, PHOENIX_CONTAINER_SCRIPT))
+        command += ('if [ -f %s ] && link_dds="$(bash %s dds-config 1 '
+                    '2>/dev/null)"; then export CYCLONEDDS_URI="file://'
+                    '$link_dds"; fi && ' % (script, script))
+    return command
 
 
 class Orca:
@@ -312,21 +332,30 @@ class Orca:
         await self.stopMonitor()
         info = link.state['info'] or {}
         root = expandHome(link.machine.workspace, info)
-        distro = workspace.get('ros_distro') or (
-            workspace.get('ros_distros') or [None])[-1]
-        if not distro:
-            raise PlanError('no ROS found on %s' % link.machine.label)
+        if workspace.get('ros_env') == 'pixi':
+            # the same environment run.sh enters (src/project/pixi)
+            pixi = (workspace.get('pixi') or {}).get('binary')
+            if not pixi:
+                raise PlanError('pixi is not installed on %s'
+                                % link.machine.label)
+            ros_setup = 'eval "$(%s shell-hook --manifest-path %s ' \
+                '--shell bash)"' % (shlex.quote(pixi),
+                                    shlex.quote(root + '/pixi.toml'))
+        else:
+            distro = workspace.get('ros_distro') or (
+                workspace.get('ros_distros') or [None])[-1]
+            if not distro:
+                raise PlanError('no ROS found on %s' % link.machine.label)
+            ros_setup = 'source ' + shlex.quote(
+                '/opt/ros/%s/setup.bash' % distro)
         with open(MONITOR_SOURCE_PATH) as file:
             source = file.read()
         script = await link.call('file.write', {
             'path': '~/.orca/ros_monitor.py', 'content': source})
-        command = 'source %s && source %s && ' % (
-            shlex.quote('/opt/ros/%s/setup.bash' % distro),
-            shlex.quote(root + '/install/setup.bash'))
+        command = '%s && source %s && ' % (
+            ros_setup, shlex.quote(root + '/install/setup.bash'))
         if self.settings['budget']['monitor_local_dds']:
-            command += ('export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp '
-                        'CYCLONEDDS_URI=%s && ' % shlex.quote(
-                            'file://%s/src/project/cyclonedds.xml' % root))
+            command += localDdsCommand(root, info.get('platform'))
         command += 'exec python3 -u ' + shlex.quote(script['path'])
         await link.call('process.start', {
             'process_id': MONITOR_PROCESS_ID, 'label': 'Bandwidth monitor',
@@ -391,6 +420,15 @@ class Orca:
         elif kind == 'restart':
             params['argv'] = await self.restarter.terminalArgv(machine_id)
             title = 'Restart · %s' % link.machine.label
+        elif kind == 'install-key' and (options or {}).get('for_machine'):
+            # A known machine whose SSH server refused this laptop's key
+            keyed = self.link(str(options['for_machine']))
+            route = keyed.key_rejected_route
+            if route is None:
+                raise PlanError('%s has no route waiting for an SSH key'
+                                % keyed.machine.label)
+            params['argv'] = self.discovery.keyCommandFor(route)
+            title = 'Install SSH key · %s' % keyed.machine.label
         elif kind == 'install-key':
             target = (options or {}).get('target') or {}
             params['argv'] = self.discovery.keyCommand(target)
@@ -404,6 +442,8 @@ class Orca:
         link.terminals.add(opened['terminal_id'])
         if kind in ('setup', 'share-install'):
             link.setup_terminals.add(opened['terminal_id'])
+        if kind == 'install-key' and (options or {}).get('for_machine'):
+            link.key_terminals[opened['terminal_id']] = keyed.machine.id
         return {'machine_id': machine_id, 'terminal_id':
                 opened['terminal_id'], 'title': title, 'kind': kind}
 

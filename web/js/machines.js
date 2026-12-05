@@ -86,12 +86,13 @@ function postReconnect(machineId) {
 }
 
 
-function Meter({ label, value, detail, percent, warnAt = 70, badAt = 90 }) {
+function Meter({ label, value, detail, percent, action, warnAt = 70,
+                 badAt = 90 }) {
     return html`
         <div class="meter">
             <div class="label">${label}</div>
             <div class="value">${value}</div>
-            <div class="caption">${detail || '\u00a0'}</div>
+            ${action || html`<div class="caption">${detail || '\u00a0'}</div>`}
             ${percent != null && html`
                 <div class="bar"><div class=${levelFor(percent, warnAt, badAt)}
                     style=${`width: ${Math.min(100, percent)}%`}></div></div>`}
@@ -101,7 +102,9 @@ function Meter({ label, value, detail, percent, warnAt = 70, badAt = 90 }) {
 
 // --- Machine card sections ---------------------------------------------------
 
-function ConnectionRow({ connection, info }) {
+function ConnectionRow({ connection, info, stats }) {
+    // With a power reading, power takes the uptime meter's place
+    const uptime = stats && stats.power ? stats.uptime_s : null;
     return html`
         <div class="connection-row">
             <span class="item"><span class="mono">${connection.route === 'local'
@@ -111,6 +114,8 @@ function ConnectionRow({ connection, info }) {
                     connection.rtt_ms)}</b></span>
                 <span class="item">clock <b>${formatOffset(
                     connection.clock_offset_ms)}</b></span>`}
+            ${uptime != null && html`<span class="item">up <b>${
+                formatDuration(uptime)}</b></span>`}
             ${info && html`<span class="item faint">${
                 `${info.os} · ${info.arch}`}</span>`}
             ${connection.update_pending && html`
@@ -118,7 +123,7 @@ function ConnectionRow({ connection, info }) {
         </div>`;
 }
 
-function Meters({ stats, info }) {
+function Meters({ stats, info, machineId }) {
     const memoryPercent = stats.memory_total_bytes
         ? 100 * stats.memory_used_bytes / stats.memory_total_bytes : null;
     const numCpus = info ? info.num_cpus : null;
@@ -128,17 +133,81 @@ function Meters({ stats, info }) {
             <${Meter} label="CPU" percent=${stats.cpu_percent}
                 value=${stats.cpu_percent == null ? '–'
                     : `${stats.cpu_percent.toFixed(0)}%`}
-                detail=${numCpus && `${numCpus} cores`} />
+                detail=${stats.temperature_c != null
+                    ? html`<${Temperature} celsius=${stats.temperature_c} />${
+                        numCpus ? ` · ${numCpus} cores` : ''}`
+                    : numCpus && `${numCpus} cores`} />
             <${Meter} label="Memory" percent=${memoryPercent}
                 value=${formatBytes(stats.memory_used_bytes)}
                 detail=${`of ${formatBytes(stats.memory_total_bytes)}`} />
             <${Meter} label="Load" value=${load == null ? '–' : load.toFixed(2)}
                 percent=${load != null && numCpus ? 100 * load / numCpus : null}
-                detail=${stats.temperature_c != null
-                    ? `${stats.temperature_c.toFixed(0)}°C` : '1 min avg'} />
-            <${Meter} label="Uptime" value=${formatDuration(stats.uptime_s)}
-                detail="since boot" />
+                detail="1 min avg" />
+            ${stats.power ? html`<${Meter} label="Power"
+                    value=${stats.power.watts == null ? '–'
+                        : `${stats.power.watts.toFixed(
+                            stats.power.watts < 1 ? 2 : 1)} W`}
+                    detail=${powerDetail(stats.power)}
+                    action=${stats.power.can_set_low_power_mode
+                        && stats.power.low_power_mode != null
+                        && html`<${LowPowerToggle} machineId=${machineId}
+                            isOn=${stats.power.low_power_mode} />`} />`
+                : html`<${Meter} label="Uptime"
+                    value=${formatDuration(stats.uptime_s)}
+                    detail="since boot" />`}
         </div>`;
+}
+
+/* The power reading is the whole system on a mac with SMC power (or the
+ * chip: CPU + GPU + Neural Engine, from powermetrics), the CPU package on
+ * Linux; low power mode slows everything ~1.7x. */
+function powerDetail(power) {
+    const parts = [];
+    if (power.low_power_mode === true) parts.push('low power');
+    if (power.watts == null && power.low_power_mode != null)
+        parts.push('no reading');
+    else if (power.source === 'rapl') parts.push('CPU package');
+    else if (power.source === 'smc') parts.push('whole system');
+    else if (power.source === 'powermetrics') parts.push('whole chip');
+    return parts.join(' · ');
+}
+
+/* CPU temperature: the hottest core on a mac (SMC), the hottest thermal zone
+ * on Linux. Apple silicon throttles around 105°C; a mac without airflow (the
+ * robot's, fan taped over) should stay well below. */
+export const TEMPERATURE_WARN_C = 85;
+export const TEMPERATURE_BAD_C = 95;
+
+export function Temperature({ celsius }) {
+    const level = celsius >= TEMPERATURE_BAD_C ? 'temperature-bad'
+        : celsius >= TEMPERATURE_WARN_C ? 'temperature-warn' : '';
+    return html`<span class=${level} title="Hottest CPU sensor">${
+        `${celsius.toFixed(0)}°C`}</span>`;
+}
+
+/* macOS low power mode: about half the power, ~1.7x slower processing. */
+function LowPowerToggle({ machineId, isOn }) {
+    const [isBusy, setIsBusy] = useState(false);
+    const [error, setError] = useState(null);
+    async function toggle() {
+        setIsBusy(true);
+        setError(null);
+        try {
+            await postJson(`/api/machines/${encodeURIComponent(machineId)}`
+                + '/power/low-power', { enabled: !isOn });
+        } catch (failure) {
+            setError(failure.message);
+        }
+        setIsBusy(false);
+    }
+    return html`
+        <button class="pill pill-toggle ${error ? 'bad' : isOn ? 'warn' : ''}"
+            onClick=${toggle} disabled=${isBusy}
+            title=${error || `macOS low power mode is ${isOn ? 'on' : 'off'}:
+                about half the power, every stage about 1.7x slower. Click to
+                turn it ${isOn ? 'off' : 'on'}.`}>
+            ${isBusy ? 'switching…' : `low power ${isOn ? 'on' : 'off'}`}
+        </button>`;
 }
 
 function wifiSummary(wifi) {
@@ -652,7 +721,27 @@ function OfflineNotice({ machineId, connection, now }) {
                 <span class="retry">retrying in ${retryIn}s</span>`}
         </div>
         ${connection.unknown_host_key && html`<${HostKeyPanel}
-            machineId=${machineId} route=${connection.unknown_host_key} />`}`;
+            machineId=${machineId} route=${connection.unknown_host_key} />`}
+        ${connection.key_rejected && html`<${KeyRejectedPanel}
+            machineId=${machineId} rejected=${connection.key_rejected} />`}`;
+}
+
+// The machine answers but its SSH server refuses this laptop's key (a new
+// account, or a reinstalled machine): install the key from a terminal here,
+// which asks for the account's password; the machine reconnects when the
+// terminal closes.
+function KeyRejectedPanel({ machineId, rejected }) {
+    return html`
+        <div class="host-key">
+            <div><b>SSH key not accepted</b> by
+                <span class="mono">${' ' + rejected.target}</span>
+                <span class="faint"> (${rejected.route})</span>. Install this
+                laptop's key once: a terminal opens and asks for the
+                account's password.</div>
+            <button class="button" onClick=${() => openTerminal('local',
+                'install-key', { for_machine: machineId })}>
+                Install my SSH key</button>
+        </div>`;
 }
 
 // --- Setup checklist ---------------------------------------------------------
@@ -755,7 +844,8 @@ export function MachineCard({ entry, machinesById, reference, now }) {
                     Restart</button>`}
             </header>
             <${RestartStatus} restart=${entry.restart} />
-            <${ConnectionRow} connection=${connection} info=${info} />
+            <${ConnectionRow} connection=${connection} info=${info}
+                stats=${stats} />
             <${OfflineNotice} machineId=${machine.id} connection=${connection}
                 now=${now} />
             ${!isOnline && html`<${LastSeen} addresses=${entry.addresses}
@@ -770,7 +860,8 @@ function CardBody({ entry, guestEntry, reference, now }) {
     const { machine, connection, info, stats, workspace, vm } = entry;
     const isOnline = connection.state === 'online';
     return html`
-            ${stats && html`<${Meters} stats=${stats} info=${info} />`}
+            ${stats && html`<${Meters} stats=${stats} info=${info}
+                machineId=${machine.id} />`}
             ${stats && html`<${NetworkSection} stats=${stats} />`}
             ${machine.workspace && html`<${WorkspaceSection}
                 path=${machine.workspace} workspace=${workspace}

@@ -265,6 +265,9 @@ class MachineLink:
                            'rtt_ms': None, 'clock_offset_ms': None,
                            'agent_hash': None, 'update_pending': False,
                            'unknown_host_key': None, 'error_details': None,
+                           # {"route", "target"}: a route whose SSH server
+                           # refused this laptop's key (Install my SSH key)
+                           'key_rejected': None,
                            'orca_kbps': None},
             'info': None,
             'stats': None,
@@ -277,6 +280,11 @@ class MachineLink:
         }
         # Terminals running a setup fix: re-check when they end.
         self.setup_terminals = set()
+        # The route behind state['connection']['key_rejected']
+        self.key_rejected_route: Optional[Route] = None
+        # Terminals installing an SSH key: terminal id -> id of the machine
+        # to reconnect when it ends
+        self.key_terminals = {}
 
     # --- State ---
 
@@ -454,9 +462,15 @@ class MachineLink:
         details = '\n'.join('%s: %s' % (
             route.describe() if route else 'local', error)
             for route, error in errors)
+        self.key_rejected_route = next(
+            (route for route, error in errors
+             if route and 'Permission denied' in (error or '')), None)
+        rejected = self.key_rejected_route
         self.setConnection(
             error=' · '.join(reasons), error_details=details,
-            unknown_host_key=unknown_key.describe() if unknown_key else None)
+            unknown_host_key=unknown_key.describe() if unknown_key else None,
+            key_rejected={'route': rejected.describe(),
+                          'target': rejected.target()} if rejected else None)
 
     def attachCommand(self, route: Optional[Route]) -> list:
         if route is None:
@@ -581,8 +595,9 @@ class MachineLink:
 
     async def serve(self):
         connection = self.connection
+        self.key_rejected_route = None
         self.setConnection(state='online', error=None, error_details=None,
-                           unknown_host_key=None)
+                           unknown_host_key=None, key_rejected=None)
         tasks = [asyncio.ensure_future(task) for task in self.pollTasks()]
         try:
             self.state['info'] = await connection.call('system.info')
@@ -746,6 +761,8 @@ class MachineLink:
             self.addInterfaceRates(data)
             self.state['stats'] = data
             self.orca.budget.onStats(self.machine.id, data)
+            for run in self.orca.runs.values():
+                run.onStats(self.machine.id, data)
             if not self.machine.is_local:
                 self.orca.finder.onStats(self.machine.id, data,
                                          self.active_route)
@@ -762,6 +779,9 @@ class MachineLink:
             if data['terminal_id'] in self.setup_terminals:
                 self.setup_terminals.discard(data['terminal_id'])
                 asyncio.ensure_future(self.refreshAfterFix())
+            keyed_id = self.key_terminals.pop(data['terminal_id'], None)
+            if keyed_id in self.orca.links_by_id:
+                self.orca.links_by_id[keyed_id].requestReconnect()
             self.orca.publish('terminal.exit',
                               dict(data, machine_id=self.machine.id))
 

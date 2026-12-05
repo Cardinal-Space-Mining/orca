@@ -437,6 +437,53 @@ def newRunId() -> str:
     return time.strftime('%Y%m%d-%H%M%S') + '-%04x' % random.randrange(65536)
 
 
+class MachineUsage:
+    '''Running means of a machine's CPU and power during a launch, and its
+    peak CPU temperature. Power is whatever the agent can read: the whole
+    system on a mac (SMC; the chip with powermetrics), the CPU package on
+    Linux (RAPL), nothing on most VMs.'''
+
+    def __init__(self):
+        self.num_samples = 0
+        self.cpu_sum = 0.0
+        self.num_cpu = 0
+        self.watts_sum = 0.0
+        self.num_watts = 0
+        self.low_power_modes = set()
+        self.temperature_max_c = None
+
+    def add(self, stats: dict):
+        self.num_samples += 1
+        if stats.get('cpu_percent') is not None:
+            self.cpu_sum += stats['cpu_percent']
+            self.num_cpu += 1
+        power = stats.get('power') or {}
+        if power.get('watts') is not None:
+            self.watts_sum += power['watts']
+            self.num_watts += 1
+        if power.get('low_power_mode') is not None:
+            self.low_power_modes.add(bool(power['low_power_mode']))
+        temperature = stats.get('temperature_c')
+        if temperature is not None and (self.temperature_max_c is None
+                                        or temperature
+                                        > self.temperature_max_c):
+            self.temperature_max_c = temperature
+
+    def summary(self) -> dict:
+        return {
+            'num_samples': self.num_samples,
+            'cpu_percent_mean': (self.cpu_sum / self.num_cpu
+                                 if self.num_cpu else None),
+            'power_w_mean': (self.watts_sum / self.num_watts
+                             if self.num_watts else None),
+            # True / False, or None if unknown or it changed during the run
+            'low_power_mode': (next(iter(self.low_power_modes))
+                               if len(self.low_power_modes) == 1 else None),
+            # The hottest CPU reading during the run
+            'temperature_max_c': self.temperature_max_c,
+        }
+
+
 class Run:
     """One launch: a scenario, a deploy or a bag pull. Process states come
     from the agents; the run orders starting and stopping.
@@ -464,6 +511,8 @@ class Run:
         # key -> {"machine_id", "process_id", "label", "task", "record"}
         self.processes = {}
         self.task = None
+        # machine id -> MachineUsage, while the launch runs
+        self.usage = {}
 
     def snapshot(self) -> dict:
         processes = list(self.processes.values())
@@ -490,7 +539,21 @@ class Run:
             'processes': [dict(entry, key=key)
                           for key, entry in self.processes.items()],
             'plan': self.plan,
+            'usage': {machine_id: usage.summary()
+                      for machine_id, usage in self.usage.items()},
         }
+
+    def onStats(self, machine_id: str, stats: dict):
+        '''Accumulate a machine's CPU and power while this launch runs on
+        it, so runs can be compared (power matters in competition).'''
+        if self.kind != 'launch' or self.is_starting or self.is_stopping:
+            return
+        running = [entry for entry in self.processes.values()
+                   if entry['machine_id'] == machine_id and entry['record']
+                   and entry['record']['state'] == 'running']
+        if not running:
+            return
+        self.usage.setdefault(machine_id, MachineUsage()).add(stats)
 
     def publish(self):
         self.orca.publish('run', self.snapshot())

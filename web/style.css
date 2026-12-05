@@ -654,6 +654,20 @@ footer {
     overflow: hidden;
     text-overflow: ellipsis;
 }
+/* Low power mode switch in the power meter, where the caption goes */
+.pill.pill-toggle {
+    margin-top: 3px;
+    max-width: 100%;
+    border: 0;
+    font: inherit;
+    font-size: 11px;
+    font-weight: 550;
+    padding: 1px 8px;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.pill.pill-toggle:hover { filter: brightness(0.95); }
+.pill.pill-toggle:disabled { cursor: progress; opacity: 0.7; }
 
 
 /* --- Controls -------------------------------------------------------------- */
@@ -869,6 +883,7 @@ pre.code {
     margin-bottom: 12px;
 }
 .run-head h2 { display: inline; margin-right: 10px; }
+.run-usage { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: -4px 0 10px; font-size: 13px; }
 /* A narrow panel puts the head's controls under its text. */
 .run-head { flex-wrap: wrap; }
 .run-head > div:first-child { flex: 1 1 320px; min-width: 0; }
@@ -1690,6 +1705,7 @@ body.is-resizing .terminal-view { opacity: 0.85; }
     min-height: 34px; }
 .map-addresses > span { display: inline-flex; align-items: center; gap: 6px;
     color: var(--text-muted); white-space: nowrap; }
+.map-addresses > .map-key-rejected { color: var(--warn-text); font-weight: 600; }
 .map-box-foot { margin-top: auto; display: flex; flex-wrap: wrap;
     align-items: center; gap: 6px; font-size: 12px; }
 .map-box-foot .pill { font-size: 10.5px; padding: 1px 7px; }
@@ -1846,3 +1862,7 @@ footer > span, .kv dd, .facts dd, .side-body td, .card-head h3, .last-seen .chip
     .kv dd { margin-bottom: 6px; }
 }
 .button-row.tight { flex-wrap: wrap; }
+
+/* CPU temperature (machines.js Temperature) */
+.temperature-warn { color: var(--warn-text); font-weight: 600; }
+.temperature-bad { color: var(--bad); font-weight: 600; }

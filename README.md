@@ -67,9 +67,9 @@ both). Machines of your own go in `~/.config/orca/machines.json` (see
 
 | Page | What it does |
 |---|---|
-| Network | Every machine and the networks between them, as a **map** (networks as lines, machines hanging from them by their ports, other devices on the lines; click anything for details) or a **list** of machine cards. A card: connection, load, network (incl. Wi-Fi channel), where an offline machine was last seen, whether it runs the same code as yours, its setup checklist, a terminal, **Restart** (a mac host shuts its VM down first and starts it again after: the remote way to recover a USB adapter macOS lost), and on a mac host its VM (start, shut down, restart, force stop, commit the overlay, back up, restore, serial console). Also the comm-link bandwidth budget, internet sharing over Ethernet, live traffic, Wi-Fi channels, and ping / port check / network scan from any machine. **Add a machine** finds a new machine (scan, shared port or address), sets up SSH access and writes its entry; **Edit machines** changes the inventory files in the app. |
+| Network | Every machine and the networks between them, as a **map** (networks as lines, machines hanging from them by their ports, other devices on the lines; click anything for details) or a **list** of machine cards. A card: connection, load, CPU temperature and power draw (macs: the whole system, from the SMC; Linux: thermal zones, and RAPL where readable), low power mode (macs, with the checklist's pmset rule), network (incl. Wi-Fi channel), where an offline machine was last seen, whether it runs the same code as yours, its setup checklist, a terminal, **Restart** (a mac host shuts its VM down first and starts it again after: the remote way to recover a USB adapter macOS lost), and on a mac host its VM (start, shut down, restart, force stop, commit the overlay, back up, restore, serial console). Also the comm-link bandwidth budget, internet sharing over Ethernet, live traffic, Wi-Fi channels, and ping / port check / network scan from any machine. **Add a machine** finds a new machine (scan, shared port or address), sets up SSH access and writes its entry; **Edit machines** changes the inventory files in the app. |
 | Launch | Pick a scenario, assign machines to its roles, add `action:=preset` arguments (typed or picked from the config's actions and presets), check the exact commands, launch. **Save as scenario…** turns the choices into a new scenario to name and save. |
-| Runs | Everything launched, deployed or pulled, with live output per process (filter by text, level or node), stop all or one. **Run again…** opens Launch with a run's machines, options and arguments filled in. |
+| Runs | Everything launched, deployed or pulled, with live output per process (filter by text, level or node), stop all or one. A launch shows each machine's mean CPU and power while it ran, and whether low power mode was on, to compare setups. **Run again…** opens Launch with a run's machines, options and arguments filled in. |
 | Deploy | Push your laptop's workspace (`<ws>/src`) to other machines and build there; compare first to see exactly what changes. |
 | Bags | Recordings on each machine with length, size and topics; pull them to your laptop, delete them on the machine once pulled. |
 | Logs | Orchestrator run logs, each package's latest build log, ROS logs, the agent's and the VM autostart log, per machine; delete logs, and clean up what piles up on each machine's disk. |
@@ -90,6 +90,11 @@ entry for you:
    fingerprints with the machine's own and trust them (it warns when another
    machine has the same key, as cloned VMs do), and install your SSH key if
    the machine doesn't accept it yet (a terminal asks for the password once).
+   Or make the device **another address of a known machine**: Orca checks its
+   host key against the one trusted for that machine (or offers the machine
+   it does match), then adds the address as that machine's last route, in
+   the machines file the machine comes from. The map's device panel has the
+   same choice.
 3. **Review**: it connects once and fills in the entry from what it finds: its
    addresses (the reachable ones), the workspace, csm-vm on a mac, and the
    lance config constants that hold its address. Save it to the team file or
@@ -537,7 +542,7 @@ web module.
 | 8 | Setup checklist per machine: checked without sudo, fixed by scripts run in a terminal there | done |
 | 8b | Network map: the Machines and Network pages merged; networks, ports with live traffic, devices and discovery on one diagram; icons throughout | done |
 | 9 | Configurability: scenario editor (new, duplicate, edit, delete; checked as you type, launch previewed); launch-config preset editing with descriptions; Settings page | done |
-| 10 | Native macOS processes | |
+| 10 | Native macOS processes: lance-ws in a pixi environment on the mac (launch, build, monitor), setup items for it, the LiDAR driver's firewall exception and power readings; CPU and power per run | done |
 
 Bugs and inconsistencies found along the way in the repos Orca works with
 (lance-2026, launch-utils, csm-vm) are logged in [FINDINGS.md](FINDINGS.md)

@@ -31,6 +31,7 @@ import codecs
 import collections
 import ctypes
 import fcntl
+import fnmatch
 import getpass
 import glob
 import hashlib
@@ -98,6 +99,39 @@ DAEMON_START_TIMEOUT_S = 10.0
 DAEMON_LOCK_TIMEOUT_S = 5.0
 STATS_CACHE_S = 1.0
 WIFI_CACHE_S = 15.0
+# Power: powermetrics (macOS, root) or Intel RAPL (Linux, if readable).
+POWERMETRICS = '/usr/bin/powermetrics'
+PMSET = '/usr/bin/pmset'
+HOMEBREW_RSYNC = '/opt/homebrew/bin/rsync'
+# Low power mode on/off, as the setup checklist's sudoers rule allows them
+LOW_POWER_COMMANDS = {True: [PMSET, '-a', 'lowpowermode', '1'],
+                      False: [PMSET, '-a', 'lowpowermode', '0']}
+POWER_INTERVAL_MS = 2000
+LOW_POWER_CACHE_S = 30.0
+# While a power permission is missing, look for its sudo rule this often
+POWER_PERMISSION_RECHECK_S = 30.0
+# SMC keys (macOS). PSTR: the whole system's power draw in watts, what the
+# Stats app shows as total power. CPU core temperature sensors per chip, as
+# Stats reads them (the M4 list checked on the robot mac); an unknown chip
+# uses every key of these lists it has.
+SMC_SYSTEM_POWER_KEY = 'PSTR'
+SMC_CPU_TEMPERATURE_KEYS = {
+    'M1': ('Tp09', 'Tp0T', 'Tp01', 'Tp05', 'Tp0D', 'Tp0H', 'Tp0L', 'Tp0P',
+           'Tp0X', 'Tp0b'),
+    'M2': ('Tp1h', 'Tp1t', 'Tp1p', 'Tp1l', 'Tp01', 'Tp05', 'Tp09', 'Tp0D',
+           'Tp0X', 'Tp0b', 'Tp0f', 'Tp0j'),
+    'M3': ('Te05', 'Te0L', 'Te0P', 'Te0S', 'Tf04', 'Tf09', 'Tf0A', 'Tf0B',
+           'Tf0D', 'Tf0E', 'Tf44', 'Tf49', 'Tf4A', 'Tf4B', 'Tf4D', 'Tf4E'),
+    'M4': ('Te05', 'Te0S', 'Te09', 'Te0H', 'Tp01', 'Tp05', 'Tp09', 'Tp0D',
+           'Tp0V', 'Tp0Y', 'Tp0b', 'Tp0e'),
+}
+# Readings outside this range are a sensor that isn't there (or broken)
+SMC_TEMPERATURE_RANGE_C = (5.0, 130.0)
+RAPL_ENERGY = '/sys/class/powercap/intel-rapl:0/energy_uj'
+# Native macOS workspaces: ROS from a pixi environment at the workspace root,
+# set up from the manifest versioned in the workspace's repo.
+PIXI_MANIFEST_SOURCE = os.path.join('src', 'project', 'pixi', 'pixi.toml')
+SOCKETFILTERFW = '/usr/libexec/ApplicationFirewall/socketfilterfw'
 WIFI_COMMAND_TIMEOUT_S = 20.0
 COMMAND_TIMEOUT_S = 5.0
 
@@ -183,6 +217,10 @@ def systemInfo(daemon_started_s):
         'user': getpass.getuser(),
         'home': os.path.expanduser('~'),
         'platform': 'macos' if IS_MACOS else 'linux',
+        # A mac's own rsync is openrsync; deploys use Homebrew's GNU rsync
+        # when it's installed (brew install rsync)
+        'gnu_rsync': (HOMEBREW_RSYNC if IS_MACOS
+                      and os.access(HOMEBREW_RSYNC, os.X_OK) else None),
         'os': osDescription(),
         'kernel': platform.release(),
         'arch': platform.machine(),
@@ -277,16 +315,282 @@ def uptimeSeconds():
     return float(uptime.split()[0]) if uptime else None
 
 
-def temperatureCelsius():
-    '''Hottest thermal zone on Linux. macOS needs root for sensors.'''
+def temperatureCelsius(smc=None):
+    '''The hottest CPU core on a mac (SMC sensors), the hottest thermal zone
+    on Linux.'''
     if IS_MACOS:
-        return None
+        readings = smc.cpuTemperatures() if smc else []
+        return max(readings) if readings else None
     readings = []
     for path in glob.glob('/sys/class/thermal/thermal_zone*/temp'):
         text = readText(path)
         if text and text.strip().lstrip('-').isdigit():
             readings.append(int(text) / 1000.0)
     return max(readings) if readings else None
+
+
+def lowPowerMode():
+    '''macOS Low Power Mode on/off (pmset), None elsewhere.'''
+    if not IS_MACOS:
+        return None
+    match = re.search(r'^\s*lowpowermode\s+(\d)', runCommand(
+        ['pmset', '-g']) or '', re.M)
+    return match.group(1) == '1' if match else None
+
+
+class SmcKeyData(ctypes.Structure):
+    '''The SMC's SMCKeyData_t: key, version (6 bytes), power limits (16
+    bytes), key info (padded to 12), result / status / command, data32, 32
+    data bytes: 80 in all.'''
+    _fields_ = [
+        ('key', ctypes.c_uint32), ('version', ctypes.c_uint8 * 6),
+        ('limits', ctypes.c_uint32 * 4), ('size', ctypes.c_uint32),
+        ('type', ctypes.c_uint32), ('attributes', ctypes.c_uint8),
+        ('padding', ctypes.c_uint8 * 3),
+        ('result', ctypes.c_uint8), ('status', ctypes.c_uint8),
+        ('command', ctypes.c_uint8), ('data32', ctypes.c_uint32),
+        ('bytes', ctypes.c_uint8 * 32)]
+
+
+class AppleSmc:
+    '''Read-only access to the Apple SMC (the System Management Controller)
+    through IOKit, as monitoring apps such as Stats do: no root needed. Gives
+    the whole system's power draw and the CPU's temperature sensors, which
+    powermetrics (root, chip power only) doesn't.'''
+
+    READ_BYTES, READ_KEY_INFO = 5, 9
+    KERNEL_INDEX_SMC = 2
+
+    def __init__(self):
+        import ctypes.util
+        self.ctypes = ctypes
+        iokit = ctypes.cdll.LoadLibrary(ctypes.util.find_library('IOKit'))
+        libc = ctypes.cdll.LoadLibrary(ctypes.util.find_library('c'))
+        iokit.IOServiceMatching.restype = ctypes.c_void_p
+        iokit.IOServiceMatching.argtypes = [ctypes.c_char_p]
+        iokit.IOServiceGetMatchingService.restype = ctypes.c_uint32
+        iokit.IOServiceGetMatchingService.argtypes = [ctypes.c_uint32,
+                                                      ctypes.c_void_p]
+        iokit.IOServiceOpen.argtypes = [
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32)]
+        iokit.IOConnectCallStructMethod.argtypes = [
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+        libc.mach_task_self.restype = ctypes.c_uint32
+        self.iokit = iokit
+
+        if ctypes.sizeof(SmcKeyData) != 80:
+            raise OSError('unexpected SMC structure size')
+        self.KeyData = SmcKeyData
+        service = iokit.IOServiceGetMatchingService(
+            0, iokit.IOServiceMatching(b'AppleSMC'))
+        if not service:
+            raise OSError('no AppleSMC service')
+        self.connection = ctypes.c_uint32()
+        if iokit.IOServiceOpen(service, libc.mach_task_self(), 0,
+                               ctypes.byref(self.connection)) != 0:
+            raise OSError('cannot open the SMC')
+        self.key_info = {}  # key -> (size, type) or None if missing
+
+    def call(self, data):
+        out = self.KeyData()
+        size = self.ctypes.c_size_t(self.ctypes.sizeof(out))
+        result = self.iokit.IOConnectCallStructMethod(
+            self.connection.value, self.KERNEL_INDEX_SMC,
+            self.ctypes.byref(data), self.ctypes.sizeof(data),
+            self.ctypes.byref(out), self.ctypes.byref(size))
+        return out if result == 0 and out.result == 0 else None
+
+    def readFloat(self, key):
+        '''A float ("flt ") key's value, or None if this Mac lacks it.'''
+        code = struct.unpack('>I', key.encode())[0]
+        if key not in self.key_info:
+            info = self.call(self.KeyData(key=code,
+                                          command=self.READ_KEY_INFO))
+            self.key_info[key] = (info.size, info.type) if info else None
+        info = self.key_info[key]
+        if info is None or info != (4, struct.unpack('>I', b'flt ')[0]):
+            return None
+        out = self.call(self.KeyData(key=code, size=4, type=info[1],
+                                     command=self.READ_BYTES))
+        if out is None:
+            return None
+        return struct.unpack('<f', bytes(out.bytes[:4]))[0]
+
+
+def appleChipFamily():
+    '''"M1" ... "M4" from the CPU's name ("Apple M4 Pro"), or None.'''
+    brand = runCommand(['sysctl', '-n', 'machdep.cpu.brand_string']) or ''
+    match = re.match(r'Apple (M\d+)', brand.strip())
+    return match.group(1) if match else None
+
+
+class SmcSensors:
+    '''The whole system's power and the hottest CPU core, from the SMC
+    (macOS, no root). Each reading is None when this Mac lacks it.'''
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.smc = None
+        self.temperature_keys = ()
+        try:
+            self.smc = AppleSmc()
+        except (OSError, AttributeError, TypeError):
+            return
+        family = appleChipFamily()
+        keys = SMC_CPU_TEMPERATURE_KEYS.get(family)
+        if keys is None:
+            keys = tuple(sorted({key for chip_keys
+                                 in SMC_CPU_TEMPERATURE_KEYS.values()
+                                 for key in chip_keys}))
+        self.temperature_keys = keys
+
+    def read(self, key):
+        try:
+            return self.smc.readFloat(key)
+        except (OSError, struct.error, ValueError):
+            return None
+
+    def systemWatts(self):
+        if self.smc is None:
+            return None
+        with self.lock:
+            watts = self.read(SMC_SYSTEM_POWER_KEY)
+        return watts if watts is not None and 0.0 <= watts < 1000.0 \
+            else None
+
+    def cpuTemperatures(self):
+        '''Readings of the CPU core sensors, in degrees Celsius.'''
+        if self.smc is None:
+            return []
+        low, high = SMC_TEMPERATURE_RANGE_C
+        with self.lock:
+            readings = [self.read(key) for key in self.temperature_keys]
+        return [value for value in readings
+                if value is not None and low < value < high]
+
+
+smc_sensors_instance = []  # the agent's one SmcSensors, made on first use
+
+
+def smcSensors():
+    '''The shared SmcSensors (one SMC connection per agent).'''
+    if not smc_sensors_instance:
+        smc_sensors_instance.append(SmcSensors())
+    return smc_sensors_instance[0]
+
+
+class PowerSampler:
+    '''Power in watts.
+
+    macOS: the whole system's draw from the SMC (no root), as the Stats app
+    shows it. Without that key, a long-running `sudo -n powermetrics`
+    (allowed by a sudoers rule from the setup checklist), which reports the
+    chip only (CPU + GPU + Neural Engine). Linux: the RAPL package energy
+    counter, if this user can read it (root-only on most kernels).'''
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.watts = None
+        self.source = None
+        self.low_power_mode = None
+        self.low_power_checked_s = 0.0
+        self.previous_energy = None  # (time_s, microjoules), RAPL
+        self.can_set_low_power_mode = False
+        self.is_reading = False  # the powermetrics thread is running
+        self.permissions_checked_s = None
+        self.smc = smcSensors() if IS_MACOS else None
+        self.has_system_power = bool(self.smc
+                                     and self.smc.systemWatts() is not None)
+
+    def start(self):
+        '''Check the sudo rules this needs, and start reading powermetrics
+        once allowed. Rechecked while something is missing, so a rule the
+        setup checklist adds later works without restarting the agent.'''
+        if not IS_MACOS:
+            return
+        now = time.time()
+        if self.permissions_checked_s is not None and (
+                now - self.permissions_checked_s < POWER_PERMISSION_RECHECK_S
+                or (self.can_set_low_power_mode
+                    and (self.is_reading or self.has_system_power))):
+            return
+        self.permissions_checked_s = now
+        self.can_set_low_power_mode = all(
+            sudoAllows(argv) for argv in LOW_POWER_COMMANDS.values())
+        if not self.is_reading and not self.has_system_power \
+                and os.path.exists(POWERMETRICS) \
+                and sudoAllows([POWERMETRICS]):
+            self.is_reading = True
+            threading.Thread(target=self.readPowermetrics,
+                             daemon=True).start()
+
+    def readPowermetrics(self):
+        command = ['sudo', '-n', POWERMETRICS, '--samplers', 'cpu_power',
+                   '-i', str(POWER_INTERVAL_MS)]
+        try:
+            process = subprocess.Popen(command, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, text=True)
+        except OSError:
+            self.is_reading = False
+            return
+        pattern = re.compile(r'^Combined Power.*:\s*([\d.]+)\s*mW')
+        for line in process.stdout:
+            match = pattern.match(line)
+            if match:
+                with self.lock:
+                    self.watts = float(match.group(1)) / 1000.0
+                    self.source = 'powermetrics'
+        with self.lock:
+            self.watts = None
+        self.is_reading = False
+
+    def raplWatts(self):
+        text = readText(RAPL_ENERGY)
+        if not text or not text.strip().isdigit():
+            return None
+        now = (time.time(), int(text))
+        previous, self.previous_energy = self.previous_energy, now
+        if previous is None or now[1] < previous[1] or now[0] <= previous[0]:
+            return None
+        return (now[1] - previous[1]) / 1e6 / (now[0] - previous[0])
+
+    def sample(self):
+        self.start()
+        if time.time() - self.low_power_checked_s >= LOW_POWER_CACHE_S:
+            self.low_power_mode = lowPowerMode()
+            self.low_power_checked_s = time.time()
+        if not IS_MACOS:
+            watts = self.raplWatts()
+            if watts is not None:
+                with self.lock:
+                    self.watts, self.source = watts, 'rapl'
+        elif self.has_system_power:
+            watts = self.smc.systemWatts()
+            with self.lock:
+                self.watts, self.source = watts, 'smc'
+        with self.lock:
+            if self.watts is None and self.low_power_mode is None:
+                return None
+            return {'watts': self.watts, 'source': self.source,
+                    'low_power_mode': self.low_power_mode,
+                    'can_set_low_power_mode': self.can_set_low_power_mode}
+
+    def setLowPowerMode(self, enabled):
+        '''Switch macOS low power mode (pmset, allowed by the checklist's
+        sudoers rule); returns the mode now in effect.'''
+        if not IS_MACOS:
+            raise RuntimeError('low power mode is a macOS setting')
+        argv = ['sudo', '-n'] + LOW_POWER_COMMANDS[bool(enabled)]
+        completed = subprocess.run(argv, capture_output=True, text=True)
+        if completed.returncode != 0:
+            raise RuntimeError(
+                'pmset failed (%s): allow it in the setup checklist'
+                % (completed.stderr.strip() or completed.returncode))
+        self.low_power_mode = lowPowerMode()
+        self.low_power_checked_s = time.time()
+        return self.low_power_mode
 
 
 
@@ -530,6 +834,7 @@ class StatsSampler:
         self.wifi_lock = threading.Lock()
         self.wifi_cache = {}  # interface name -> (sampled_s, wifi info)
         self.wifi_refreshing = set()  # interface names; guarded by wifi_lock
+        self.power = PowerSampler()
 
     def cpuPercent(self):
         current = cpuTicks()
@@ -577,7 +882,8 @@ class StatsSampler:
             'memory_used_bytes': memoryUsedBytes(),
             'memory_total_bytes': memoryTotalBytes(),
             'uptime_s': uptimeSeconds(),
-            'temperature_c': temperatureCelsius(),
+            'temperature_c': temperatureCelsius(self.power.smc),
+            'power': self.power.sample(),
             'interfaces': self.interfaces(),
             'default_route': defaultRoute(),
         }
@@ -593,19 +899,63 @@ def git(repository, *args):
     return output.strip() if output is not None else None
 
 
+def pixiBinary():
+    found = shutil.which('pixi')
+    if found:
+        return found
+    default = os.path.expanduser('~/.pixi/bin/pixi')
+    return default if os.access(default, os.X_OK) else None
+
+
+def pixiStatus(root):
+    '''The workspace's pixi environment (native macOS ROS): whether pixi,
+    the manifest at the workspace root and its environment exist, and
+    whether the manifest matches the one versioned in src (None if src has
+    none).'''
+    manifest = os.path.join(root, 'pixi.toml')
+    source = os.path.join(root, PIXI_MANIFEST_SOURCE)
+    current = None
+    if os.path.isfile(manifest) and os.path.isfile(source):
+        current = fileHash(manifest) == fileHash(source)
+    return {
+        'binary': pixiBinary(),
+        'has_manifest': os.path.isfile(manifest),
+        'has_source_manifest': os.path.isfile(source),
+        'has_environment': os.path.isdir(
+            os.path.join(root, '.pixi', 'envs', 'default', 'conda-meta')),
+        'manifest_current': current,
+    }
+
+
 def workspaceStatus(path):
     '''Git and build state of a colcon workspace whose repo is <path>/src.'''
     root = os.path.expanduser(path)
     repository = os.path.join(root, 'src')
+    pixi = pixiStatus(root)
     status = {'path': path, 'exists': os.path.isdir(repository),
-              'ros_distros': installedRosDistros()}
+              'ros_distros': installedRosDistros(),
+              # "pixi": ROS comes from the workspace's pixi environment
+              # (run.sh and build.sh enter it); "system": /opt/ros
+              'ros_env': 'pixi' if pixi['has_manifest'] else 'system',
+              'pixi': pixi}
     if not status['exists']:
         return status  # a first deploy creates it
+
+    # Build state, also for a src that isn't a git checkout (copied some
+    # other way than Orca's push)
+    latest_build = os.path.join(root, 'log', 'latest_build')
+    status['has_install'] = os.path.isdir(os.path.join(root, 'install'))
+    status['last_build_s'] = (os.stat(latest_build).st_mtime
+                              if os.path.exists(latest_build) else None)
+    status['ros_distro'] = builtRosDistro(root)
+    usage = shutil.disk_usage(root)
+    status['disk'] = {'free_bytes': usage.free, 'total_bytes': usage.total}
 
     head = git(repository, 'rev-parse', 'HEAD')
     status['is_git'] = head is not None
     if head is None:
         return status
+    status['fingerprint'] = codeFingerprint(repository)
     porcelain = git(repository, 'status', '--porcelain') or ''
     last_commit = (git(repository, 'log', '-1', '--format=%s%x1f%ct')
                    or '\x1f0').split('\x1f')
@@ -623,14 +973,6 @@ def workspaceStatus(path):
             if line[:1] in ('+', '-', 'U')]),
     })
 
-    latest_build = os.path.join(root, 'log', 'latest_build')
-    status['has_install'] = os.path.isdir(os.path.join(root, 'install'))
-    status['last_build_s'] = (os.stat(latest_build).st_mtime
-                              if os.path.exists(latest_build) else None)
-    status['fingerprint'] = codeFingerprint(repository)
-    status['ros_distro'] = builtRosDistro(root)
-    usage = shutil.disk_usage(root)
-    status['disk'] = {'free_bytes': usage.free, 'total_bytes': usage.total}
     return status
 
 
@@ -761,7 +1103,8 @@ EEE_DRIVERS = ('r8152',)  # Realtek RTL8153/8156 USB Ethernet
 EEE_UDEV_RULE = '/etc/udev/rules.d/70-orca-eee.rules'
 # Installed before the rename to Orca; does the same.
 OLD_EEE_UDEV_RULE = '/etc/udev/rules.d/70-orchestrator-eee.rules'
-CAN_COMMANDS = ('/usr/bin/slcand', 'link set can0 up')
+# What phoenix-driver's can_bringup.sh / can_shutdown.sh run as root
+CAN_COMMANDS = ('/usr/bin/slcand', 'link set can0 up', '/usr/bin/pkill slcand')
 VM_COMMANDS = ('/opt/homebrew/bin/qemu-system-aarch64',
                '/opt/homebrew/bin/socat')
 # What run-vm.sh runs as root: QEMU, its monitor (socat), force stop (kill)
@@ -807,11 +1150,86 @@ def rebootMachine(check_only=False):
     return {'ok': True}
 
 
+SUDO_LIST_HEADER = re.compile(r'^User \S+ may run the following commands')
+SUDO_RULE = re.compile(r'^\(([^)]*)\)\s*(.*)$')
+SUDO_TAG = re.compile(r'^([A-Z_]+):\s*')
+SUDO_RULES_CACHE_S = 2.0
+sudo_rules_cache = [0.0, None]  # [time read, rules]
+
+
+def parseSudoRules(listing):
+    """The (nopasswd, command pattern) rules for running commands as root,
+    in order, from `sudo -l` output. A tag (NOPASSWD:, PASSWD:, ...)
+    applies to the commands after it in the same entry."""
+    rules = []
+    is_listing = False
+    for line in listing.splitlines():
+        if SUDO_LIST_HEADER.match(line):
+            is_listing = True
+            continue
+        match = SUDO_RULE.match(line.strip()) if is_listing else None
+        if not match:
+            continue
+        runas_users = {user.strip() for user
+                       in match.group(1).split(':')[0].split(',')}
+        if not runas_users & {'ALL', 'root'}:
+            continue
+        nopasswd = False
+        for command in re.split(r'(?<!\\),\s*', match.group(2)):
+            tag = SUDO_TAG.match(command)
+            while tag:
+                if tag.group(1) in ('NOPASSWD', 'PASSWD'):
+                    nopasswd = tag.group(1) == 'NOPASSWD'
+                command = command[tag.end():]
+                tag = SUDO_TAG.match(command)
+            command = command.strip().replace('\\,', ',').replace('\\:', ':')
+            if command:
+                rules.append((nopasswd, command))
+    return rules
+
+
+def sudoRuleMatches(pattern, argv):
+    """Whether a sudoers command pattern covers argv: ALL, a path alone
+    (any arguments), or a path with arguments (sudo's wildcards)."""
+    if pattern == 'ALL':
+        return True
+    path, _, arguments = pattern.partition(' ')
+    if not fnmatch.fnmatchcase(argv[0], path):
+        return False
+    if not arguments:
+        return True
+    if arguments == '""':
+        return len(argv) == 1
+    return fnmatch.fnmatchcase(' '.join(argv[1:]), arguments)
+
+
+def sudoRules():
+    now = time.time()
+    if sudo_rules_cache[1] is None \
+            or now - sudo_rules_cache[0] > SUDO_RULES_CACHE_S:
+        try:
+            completed = subprocess.run(['sudo', '-n', '-l'],
+                                       capture_output=True, text=True,
+                                       timeout=10)
+            listing = completed.stdout if completed.returncode == 0 else ''
+        except (OSError, subprocess.TimeoutExpired):
+            listing = ''
+        sudo_rules_cache[:] = [now, parseSudoRules(listing)]
+    return sudo_rules_cache[1]
+
+
 def sudoAllows(argv):
-    """True if sudo runs this command without asking for a password."""
-    completed = subprocess.run(['sudo', '-n', '-l'] + list(argv),
-                               capture_output=True, text=True)
-    return completed.returncode == 0
+    """True if sudo runs this command as root without asking for a
+    password. `sudo -n -l COMMAND` can't tell: once any rule is NOPASSWD,
+    it answers without a password for anything the usual "(ALL) ALL"
+    admin rule permits, password or not. So read the rules: the last one
+    that matches decides, as in sudoers."""
+    allowed = False
+    for nopasswd, pattern in sudoRules():
+        negated = pattern.startswith('!')
+        if sudoRuleMatches(pattern.lstrip('!'), list(argv)):
+            allowed = nopasswd and not negated
+    return allowed
 
 
 def eeeInterfaces():
@@ -888,11 +1306,12 @@ def setupChecks(options):
         if 'can' in tags:
             ip = shutil.which('ip') or '/usr/sbin/ip'
             allowed = sudoAllows([CAN_COMMANDS[0]]) and sudoAllows(
-                [ip] + CAN_COMMANDS[1].split())
+                [ip] + CAN_COMMANDS[1].split()) and sudoAllows(
+                CAN_COMMANDS[2].split())
             check('can-sudo', 'CAN without a password',
                   'ok' if allowed else 'todo',
                   'run.sh --canbus can bring up CAN.' if allowed else
-                  'sudo asks for a password for slcand / ip link, so '
+                  'sudo asks for a password for slcand / ip link / pkill, so '
                   'run.sh --canbus fails when started from Orca.')
         if 'sharing' in tags or options.get('is_local'):
             helper_hash = fileHash(SHARE_HELPER_PATH)
@@ -940,11 +1359,25 @@ def setupChecks(options):
                   'socat, kill or qemu-img, so starting, stopping or '
                   'force-stopping the VM from Orca fails.')
     if options.get('workspace'):
-        distros = installedRosDistros()
-        check('ros', 'ROS 2', 'ok' if distros else 'todo',
-              'Installed: %s.' % ', '.join(distros) if distros else
-              'No ROS under /opt/ros: install it to build the workspace.')
         root = os.path.expanduser(options['workspace'])
+        pixi = pixiStatus(root)
+        if IS_MACOS or pixi['has_manifest']:
+            check(*pixiCheck(options['workspace'], pixi))
+        else:
+            distros = installedRosDistros()
+            check('ros', 'ROS 2', 'ok' if distros else 'todo',
+                  'Installed: %s.' % ', '.join(distros) if distros else
+                  'No ROS under /opt/ros: install it to build the '
+                  'workspace.')
+        if IS_MACOS:
+            has_rsync = os.access(HOMEBREW_RSYNC, os.X_OK)
+            check('rsync', 'rsync (Homebrew)', 'ok' if has_rsync else 'todo',
+                  'Deploys use GNU rsync from Homebrew.' if has_rsync else
+                  'Only macOS\'s openrsync: deploys work, but without '
+                  'progress (brew install rsync).')
+            firewall = rosFirewallCheck(root)
+            if firewall:
+                check(*firewall)
         built = os.path.exists(os.path.join(root, 'install', 'setup.sh'))
         exists = os.path.isdir(os.path.join(root, 'src'))
         check('workspace', 'Workspace', 'ok' if built else 'todo',
@@ -952,7 +1385,132 @@ def setupChecks(options):
               '%s %s: deploy and build it from the Deploy page.' % (
                   options['workspace'],
                   'is not built' if exists else 'does not exist'))
+    if IS_MACOS and os.path.exists(POWERMETRICS):
+        has_system_power = smcSensors().systemWatts() is not None
+        allowed = (has_system_power or sudoAllows([POWERMETRICS])) and all(
+            sudoAllows(argv) for argv in LOW_POWER_COMMANDS.values())
+        reading = ('The card shows the whole system\'s power draw (SMC)'
+                   if has_system_power else
+                   'The card shows the chip\'s power draw (powermetrics)')
+        check('power-sudo', 'Power readings and low power mode',
+              'ok' if allowed else 'optional',
+              reading + ' and switches low power mode (pmset).' if allowed
+              else ('pmset needs sudo' if has_system_power
+                    else 'powermetrics and pmset need sudo')
+              + ': allow it without a password to switch low power mode '
+              'from the card' + ('.' if has_system_power
+                                 else ' and see the power draw.'))
     return checks
+
+
+def pixiCheck(workspace, pixi):
+    '''(id, title, state, detail) for a native macOS workspace's ROS.'''
+    if not pixi['binary']:
+        return ('pixi', 'ROS 2 (pixi)', 'todo',
+                'pixi isn\'t installed: it provides ROS on macOS.')
+    if not pixi['has_manifest']:
+        return ('pixi', 'ROS 2 (pixi)', 'todo',
+                'No pixi.toml in %s yet: set up its ROS environment%s.' % (
+                    workspace, '' if pixi['has_source_manifest'] else
+                    ' after deploying the workspace (the manifest comes '
+                    'from src/project/pixi)'))
+    if not pixi['has_environment']:
+        return ('pixi', 'ROS 2 (pixi)', 'todo',
+                'pixi.toml is there but its environment isn\'t installed.')
+    if pixi['manifest_current'] is False:
+        return ('pixi', 'ROS 2 (pixi)', 'todo',
+                'pixi.toml differs from src/project/pixi/pixi.toml: update '
+                'the environment.')
+    return ('pixi', 'ROS 2 (pixi)', 'ok',
+            'ROS from the workspace\'s pixi environment.')
+
+
+MACH_O_MAGICS = (b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf',
+                 b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca')
+# Programs from the pixi environment that lance launches run
+PIXI_ROS_PROGRAMS = ('bin/python3',
+                     'lib/foxglove_bridge/foxglove_bridge',
+                     'lib/robot_state_publisher/robot_state_publisher',
+                     'lib/joy/joy_node')
+
+
+def isMachO(path):
+    try:
+        with open(path, 'rb') as file:
+            return file.read(4) in MACH_O_MAGICS
+    except OSError:
+        return False
+
+
+def rosPrograms(root):
+    '''Real paths of the programs a native workspace runs that receive
+    network traffic: the workspace's executables (install/<pkg>/lib/<pkg>/,
+    which --symlink-install links into build/) and the environment's
+    Python, Foxglove bridge, robot_state_publisher and joy.'''
+    candidates = glob.glob(os.path.join(root, 'install', '*', 'lib', '*', '*'))
+    environment = os.path.join(root, '.pixi', 'envs', 'default')
+    candidates += [os.path.join(environment, path)
+                   for path in PIXI_ROS_PROGRAMS]
+    programs = []
+    for path in candidates:
+        real = os.path.realpath(path)
+        if os.path.isfile(real) and os.access(real, os.X_OK) \
+                and isMachO(real) and real not in programs:
+            programs.append(real)
+    return sorted(programs)
+
+
+def firewallAllowedApps():
+    '''Paths the application firewall allows incoming connections for.'''
+    allowed = set()
+    listing = (runCommand([SOCKETFILTERFW, '--listapps']) or '').splitlines()
+    for index, line in enumerate(listing):
+        if not re.match(r'^\s*\d+\s*:', line):
+            continue
+        following = listing[index + 1] if index + 1 < len(listing) else ''
+        if 'Allow incoming' in following:
+            allowed.add(line.split(':', 1)[1].strip())
+    return allowed
+
+
+def rosFirewallCheck(root):
+    '''With the macOS application firewall on, incoming UDP to programs it
+    doesn't allow is dropped at the socket (no prompt appears for a
+    command-line program): the LiDAR driver gets no scans, and DDS from the
+    mac's VM (run.sh --vm-link) never reaches the mac's nodes. None if
+    nothing is built or the firewall is off.'''
+    if not os.path.exists(SOCKETFILTERFW):
+        return None
+    programs = rosPrograms(root)
+    if not programs:
+        return None
+    state = runCommand([SOCKETFILTERFW, '--getglobalstate']) or ''
+    if 'enabled' not in state:
+        return None
+    allowed = firewallAllowedApps()
+    missing = [path for path in programs if path not in allowed]
+    # The sudoers rule the fix installs lets build.sh allow programs a build
+    # adds (exceptions survive rebuilds, but not new programs)
+    real_root = os.path.realpath(root)
+    automatic = sudoAllows([SOCKETFILTERFW, '--add',
+                            os.path.join(real_root, 'build', 'program')])
+    title = 'Firewall exceptions for ROS programs'
+    if not missing and automatic:
+        return ('ros-firewall', title, 'ok',
+                'The firewall lets the %d ROS programs receive (LiDAR scans, '
+                'DDS from the VM); builds allow new ones.'
+                % len(programs))
+    if not missing:
+        return ('ros-firewall', title, 'todo',
+                'The %d ROS programs are allowed now; the fix also lets '
+                'builds allow programs they add.' % len(programs))
+    names = sorted({os.path.basename(path) for path in missing})
+    return ('ros-firewall', title, 'todo',
+            'The firewall drops incoming traffic for %s: the LiDAR driver '
+            'gets no scans and the VM\'s topics don\'t arrive.%s'
+            % (', '.join(names[:4]) + (' and %d more' % (len(names) - 4)
+                                       if len(names) > 4 else ''),
+               ' Build again, or run the fix.' if automatic else ''))
 
 
 
@@ -2443,6 +3001,7 @@ class Daemon:
             'share.status': self.methodShareStatus,
             'machine.survey': self.methodMachineSurvey,
             'setup.check': self.methodSetupCheck,
+            'power.set_low_power_mode': self.methodSetLowPowerMode,
             'share.up': self.methodShareUp,
             'share.down': self.methodShareDown,
             'machine.reboot': self.methodMachineReboot,
@@ -2598,6 +3157,13 @@ class Daemon:
     async def methodSetupCheck(self, session, params):
         return {'checks': await self.inThread(setupChecks, params),
                 'user': getpass.getuser()}
+
+    async def methodSetLowPowerMode(self, session, params):
+        sampler = self.sampler or StatsSampler()
+        mode = await self.inThread(sampler.power.setLowPowerMode,
+                                   params['enabled'])
+        self.last_stats_s = 0.0  # the next stats show the new mode
+        return {'low_power_mode': mode}
 
     async def methodMachineSurvey(self, session, params):
         stats = await self.currentStats()

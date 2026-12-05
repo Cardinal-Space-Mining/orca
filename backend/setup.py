@@ -44,7 +44,11 @@ FIXES = {
         'sudo loginctl enable-linger "$(id -un)"\n'),
     'rsync': (
         'Install rsync (for deploying code)',
-        'sudo apt-get install -y rsync\n'),
+        'if [ "$(uname)" = Darwin ]; then\n'
+        '  /opt/homebrew/bin/brew install rsync\n'
+        'else\n'
+        '  sudo apt-get install -y rsync\n'
+        'fi\n'),
     'avahi': (
         'Answer to <hostname>.local (mDNS)',
         'sudo apt-get install -y avahi-daemon\n'
@@ -69,8 +73,8 @@ FIXES = {
         'Let run.sh --canbus bring up CAN without a password',
         'RULE="$(mktemp)"\n'
         'echo "$(id -un) ALL=(root) NOPASSWD: /usr/bin/slcand, '
-        '/usr/bin/ip link *, /usr/sbin/ip link *, /usr/bin/pkill slcand, '
-        '/usr/bin/pkill -f slcand*" > "$RULE"\n'
+        '/usr/bin/ip link *, /usr/sbin/ip link *, /usr/bin/pkill slcand" '
+        '> "$RULE"\n'
         'sudo visudo -cf "$RULE"\n'
         'sudo install -o root -g root -m 0440 "$RULE" '
         '/etc/sudoers.d/csm-can\n'
@@ -101,6 +105,51 @@ FIXES = {
     'vm-tools': (
         'Install QEMU and socat with Homebrew',
         '/opt/homebrew/bin/brew install qemu socat\n'),
+    'power-sudo': (
+        'Let Orca read the power draw and switch low power mode without a '
+        'password',
+        'RULE="$(mktemp)"\n'
+        'echo "$(id -un) ALL=(root) NOPASSWD: /usr/bin/powermetrics, '
+        '/usr/bin/pmset -a lowpowermode 0, /usr/bin/pmset -a lowpowermode 1" '
+        '> "$RULE"\n'
+        'sudo visudo -cf "$RULE"\n'
+        'sudo install -o root -g wheel -m 0440 "$RULE" '
+        '/etc/sudoers.d/orca-power\n'
+        'rm -f "$RULE"\n'),
+}
+# Fixes that need the machine's workspace path ($WORKSPACE in the script).
+WORKSPACE_FIXES = {
+    'pixi': (
+        'Set up ROS (pixi environment) for the native workspace',
+        'cd "$WORKSPACE"\n'
+        'PIXI="$(command -v pixi || echo "$HOME/.pixi/bin/pixi")"\n'
+        'if [ ! -x "$PIXI" ]; then\n'
+        '  curl -fsSL https://pixi.sh/install.sh | bash\n'
+        '  PIXI="$HOME/.pixi/bin/pixi"\n'
+        'fi\n'
+        'cp src/project/pixi/pixi.toml pixi.toml\n'
+        '[ -f src/project/pixi/pixi.lock ] && cp src/project/pixi/pixi.lock '
+        'pixi.lock\n'
+        '"$PIXI" install\n'),
+    'ros-firewall': (
+        'Let the ROS programs through the macOS firewall, now and after '
+        'every build',
+        # 1. a sudoers rule: socketfilterfw --add / --unblockapp for paths in
+        #    this workspace only, so build.sh can allow programs a build adds
+        'FIREWALL=/usr/libexec/ApplicationFirewall/socketfilterfw\n'
+        'REAL_WORKSPACE="$(cd "$WORKSPACE" && pwd -P)"\n'
+        'RULE="$(mktemp)"\n'
+        # (--remove clears stale entries; it only makes the firewall
+        # stricter)
+        'echo "$(id -un) ALL=(root) NOPASSWD: $FIREWALL --add '
+        '$REAL_WORKSPACE/*, $FIREWALL --unblockapp $REAL_WORKSPACE/*, '
+        '$FIREWALL --remove *" > "$RULE"\n'
+        'sudo visudo -cf "$RULE"\n'
+        'sudo install -o root -g wheel -m 0440 "$RULE" '
+        '/etc/sudoers.d/orca-firewall\n'
+        'rm -f "$RULE"\n'
+        # 2. allow what is built now (the same script build.sh runs)
+        'bash "$WORKSPACE/src/project/pixi/allow_firewall.sh" "$WORKSPACE"\n'),
 }
 # Fixed elsewhere in the app.
 LINK_FIXES = {'workspace': ('Deploy', '#/deploy')}
@@ -145,7 +194,8 @@ class Setup:
         link.publish()
 
     def fixFor(self, check_id: str):
-        if check_id in FIXES or check_id == 'sharing':
+        if check_id in FIXES or check_id in WORKSPACE_FIXES \
+                or check_id == 'sharing':
             return {'kind': 'terminal'}
         if check_id == 'csm-vm':
             return {'kind': 'terminal'} if localRunVm() else None
@@ -164,6 +214,15 @@ class Setup:
             title, body = await self.pushRunVm(link)
         elif check_id in FIXES:
             title, body = FIXES[check_id]
+        elif check_id in WORKSPACE_FIXES:
+            workspace = link.machine.workspace
+            if not workspace or not SAFE_PATH.match(workspace):
+                raise PlanError('%s has no usable workspace path'
+                                % link.machine.label)
+            title, body = WORKSPACE_FIXES[check_id]
+            shell_path = ('"$HOME"/' + workspace[2:]
+                          if workspace.startswith('~/') else '"%s"' % workspace)
+            body = 'WORKSPACE=%s\n' % shell_path + body
         else:
             raise PlanError('nothing to run for "%s"' % check_id)
         written = await link.call('file.write', {
